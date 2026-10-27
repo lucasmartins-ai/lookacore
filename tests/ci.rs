@@ -62,7 +62,7 @@ fn repo(name: &str) -> PathBuf {
 }
 
 fn leg_of(dir: &Path) -> Leg {
-    let mut legs = workflow::plan(dir, "HEAD", &Map::new(), &Map::new(), &Map::new(), &mut vec![]).unwrap();
+    let mut legs = workflow::plan(dir, "HEAD", &Map::new(), &Map::new(), Map::new, &mut vec![]).unwrap();
     assert_eq!(legs.len(), 1);
     legs.remove(0)
 }
@@ -663,6 +663,23 @@ fn the_repo_visibility_cache_is_not_followed_through_a_symlink() {
     assert_eq!(legs_os(&v), [(json!("windows-latest"), json!("github-only"), Value::Null)], "{v}");
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{\"private\":false,\"visibility\":\"public\"}", "not written through the link");
     assert!(std::fs::symlink_metadata(&cache).unwrap().file_type().is_symlink());
+    done(&dir, &home);
+}
+
+/// gh is asked for the repository's visibility only when a workflow reads it (`github.event.repository.private` or
+/// `.visibility`, or `github.repository_visibility`): a push never waits on a hung gh for nothing. Nothing runs here.
+#[test]
+fn gh_is_asked_only_when_a_workflow_reads_the_visibility() {
+    let (dir, home) = wf_repo("lazygh", "on: pull_request\njobs:\n  t:\n    runs-on: windows-latest\n    steps:\n      - run: echo hi\n");
+    fake_gh(&home, "sleep 30\n");
+    let t = std::time::Instant::now();
+    let (_, v) = ci_json(&dir, &home, &[]);
+    assert!(t.elapsed() < std::time::Duration::from_secs(5) && !home.join("gh.log").exists(), "gh asked, {:?}: {v}", t.elapsed());
+    commit_files(&dir, &[(".github/workflows/ci.yml", "on: pull_request\njobs:\n  t:\n    if: github.repository_visibility == 'private'\n    runs-on: windows-latest\n    steps:\n      - run: echo hi\n")]);
+    fake_gh(&home, "echo '{\"private\":true,\"visibility\":\"private\"}'\n");
+    let (_, v) = ci_json(&dir, &home, &[]);
+    assert_eq!((legs_os(&v).len(), &v["legs"][0]["where"]), (1, &json!("github-only")), "{v}");
+    assert!(std::fs::read_to_string(home.join("gh.log")).unwrap().starts_with("api repos/acme/lazygh "));
     done(&dir, &home);
 }
 

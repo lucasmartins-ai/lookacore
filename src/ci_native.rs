@@ -443,7 +443,7 @@ fn legs(root: &Path, rev: &str, report: &mut Report) -> Result<Vec<LegResult>, S
     let (_, sha) = ci_run::commit(root, rev)?;
     report.rev = sha.clone();
     let secrets = secrets(root)?;
-    let legs = workflow::plan(root, &sha, &secrets, &vars(root)?, &repo_facts(root), &mut report.notes)?;
+    let legs = workflow::plan(root, &sha, &secrets, &vars(root)?, || repo_facts(root), &mut report.notes)?;
     if legs.is_empty() {
         return Err("no workflow runs on pull_request".into());
     }

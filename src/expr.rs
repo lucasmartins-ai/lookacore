@@ -256,7 +256,7 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
     let mut segs = p.split('.');
     let head = segs.next().unwrap_or("").to_ascii_lowercase();
     let (map, known, missing): (&Map<String, Value>, Option<&[&str]>, Option<&str>) = match head.as_str() {
-        "github" => (&ctx.github, Some(&["sha", "ref", "event_name", "workspace", "repository", "repository_owner", "head_ref", "base_ref", "actor", "event"]), None),
+        "github" => (&ctx.github, Some(&["sha", "ref", "event_name", "workspace", "repository", "repository_owner", "repository_visibility", "head_ref", "base_ref", "actor", "event"]), None),
         "runner" => (&ctx.runner, Some(&["os", "arch"]), None),
         "env" => (&ctx.env, None, None),
         "matrix" => (&ctx.matrix, None, None),

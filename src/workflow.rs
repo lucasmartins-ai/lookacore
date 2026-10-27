@@ -980,10 +980,19 @@ fn gh_login() -> String {
     dir.and_then(|d| std::fs::read_to_string(d.join("hosts.yml")).ok()).map_or(String::new(), |t| gh_user(&t))
 }
 
+/// Whether a workflow's text reads what only GitHub's API says of the repository: `github.event.repository.private`
+/// or `.visibility`, or `github.repository_visibility`.
+// ponytail: a text match, so a comment asks gh too and the whole `github.event.repository` object read as text lacks them
+fn reads_visibility(src: &str) -> bool {
+    let s = src.to_ascii_lowercase();
+    ["repository.private", "repository.visibility", "repository_visibility"].iter().any(|k| s.contains(k))
+}
+
 /// Plans every workflow under `.github/workflows` as it is at `rev`, read with `git ls-tree` and `git show`, never
-/// from the working tree: the uncommitted edits are not what a push sends. `repo` is what GitHub's API says of the
-/// repository (`private`, `visibility`), for `github.event.repository`. `notes` gets what no leg can carry (`legs`).
-pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>, vars: &Map<String, Value>, repo: &Map<String, Value>, notes: &mut Vec<String>) -> Result<Vec<Leg>, String> {
+/// from the working tree: the uncommitted edits are not what a push sends. `repo` gives what GitHub's API says of the
+/// repository (`private`, `visibility`), for `github.event.repository` and `github.repository_visibility`; it is asked
+/// only when a workflow reads them (`reads_visibility`). `notes` gets what no leg can carry (`legs`).
+pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>, vars: &Map<String, Value>, repo: impl FnOnce() -> Map<String, Value>, notes: &mut Vec<String>) -> Result<Vec<Leg>, String> {
     if rev.is_empty() || rev.starts_with('-') {
         return Err(format!("{rev}: not a revision"));
     }
@@ -997,15 +1006,21 @@ pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>, vars: &Map<Str
     // the PR's base: the repo's default branch, as `origin/HEAD` has it
     let base_ref = git_line(root, &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"]).ok().and_then(|r| r.strip_prefix("origin/").map(str::to_string)).unwrap_or_default();
     let mut ctx = Ctx { vars: vars.clone(), ..pr_ctx(&sha, &slug, &head_ref, &base_ref, &gh_login(), secrets.clone()) };
-    if let Some(Value::Object(r)) = ctx.github.get_mut("event").and_then(|e| e.get_mut("repository")) {
-        r.extend(repo.clone());
-    }
-    let mut out = vec![];
+    let mut srcs = vec![];
     for path in ls_tree(root, &sha, ".github/workflows")?.into_iter().filter(|p| p.ends_with(".yml") || p.ends_with(".yaml")) {
         let src = git(root, &["show", &format!("{sha}:{path}")])?;
-        out.extend(legs_noted(&path, &String::from_utf8_lossy(&src), &dockerfiles, &ctx, notes));
+        srcs.push((path, String::from_utf8_lossy(&src).into_owned()));
     }
-    Ok(out)
+    if srcs.iter().any(|(_, s)| reads_visibility(s)) {
+        let repo = repo();
+        if let Some(v) = repo.get("visibility") {
+            ctx.github.insert("repository_visibility".into(), v.clone());
+        }
+        if let Some(Value::Object(r)) = ctx.github.get_mut("event").and_then(|e| e.get_mut("repository")) {
+            r.extend(repo);
+        }
+    }
+    Ok(srcs.iter().flat_map(|(path, src)| legs_noted(path, src, &dockerfiles, &ctx, notes)).collect())
 }
 
 #[cfg(test)]
@@ -1639,14 +1654,14 @@ mod tests {
     #[test]
     fn plan_reads_workflows_at_rev() {
         let dir = temp_repo("rev");
-        let l = plan(&dir, "HEAD", &Map::new(), &Map::new(), &Map::new(), &mut vec![]).unwrap();
+        let l = plan(&dir, "HEAD", &Map::new(), &Map::new(), Map::new, &mut vec![]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(l.len(), 1, "the untracked workflow is not at HEAD");
         assert_eq!(l[0].workflow, ".github/workflows/pr.yml");
         let StepKind::Run { script, .. } = &l[0].steps[0].kind else { panic!() };
         assert_eq!(script, "echo old");
         assert_eq!(l[0].dockerfile.as_deref(), Some(".looka/ci/test.Dockerfile"));
-        assert!(plan(&dir, "HEAD", &Map::new(), &Map::new(), &Map::new(), &mut vec![]).is_err(), "not a repository any more");
+        assert!(plan(&dir, "HEAD", &Map::new(), &Map::new(), Map::new, &mut vec![]).is_err(), "not a repository any more");
     }
 
     /// The base is `origin/HEAD`'s branch, unknown without it. The head is the checked-out branch when `rev` is HEAD,
@@ -1655,7 +1670,7 @@ mod tests {
     fn plan_reads_the_branches_from_local_refs() {
         let dir = temp_repo("refs");
         let refs = |rev: &str| {
-            let l = plan(&dir, rev, &Map::new(), &Map::new(), &Map::new(), &mut vec![]).unwrap();
+            let l = plan(&dir, rev, &Map::new(), &Map::new(), Map::new, &mut vec![]).unwrap();
             (l[0].github.get("head_ref").cloned(), l[0].github.get("base_ref").cloned())
         };
         sh(&dir, &["checkout", "-q", "-b", "feat"]);
@@ -1673,7 +1688,7 @@ mod tests {
     #[test]
     fn plan_finds_the_repo_from_a_subdirectory_root() {
         let dir = temp_repo("subdir");
-        let l = plan(&dir.join("sub/deep"), "HEAD", &Map::new(), &Map::new(), &Map::new(), &mut vec![]).unwrap();
+        let l = plan(&dir.join("sub/deep"), "HEAD", &Map::new(), &Map::new(), Map::new, &mut vec![]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].workflow, ".github/workflows/pr.yml");
@@ -1682,7 +1697,7 @@ mod tests {
 
     #[test]
     fn plan_refuses_an_option_as_rev() {
-        let e = plan(std::path::Path::new("."), "--output=/tmp/x", &Map::new(), &Map::new(), &Map::new(), &mut vec![]).unwrap_err();
+        let e = plan(std::path::Path::new("."), "--output=/tmp/x", &Map::new(), &Map::new(), Map::new, &mut vec![]).unwrap_err();
         assert!(e.contains("--output"), "{e}");
     }
 
