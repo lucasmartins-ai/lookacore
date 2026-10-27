@@ -239,10 +239,11 @@ fn check_toolchains(leg: &mut Leg, ws: &str) -> usize {
             "node" => &["node", "--version"],
             "python" => &["python3", "--version"],
             "go" => &["go", "version"],
-            _ => &["rustc", "--version"],
+            "rust" => &["rustc", "--version"],
+            _ => &[], // java, dotnet, …: no version lkc reads, so nothing to compare
         };
-        let out = kept(&mut Command::new(argv[0])).args(&argv[1..]).current_dir(ws).stdin(Stdio::null()).output();
-        let version = out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned());
+        let out = argv.first().map(|p| kept(&mut Command::new(p)).args(&argv[1..]).current_dir(ws).stdin(Stdio::null()).output());
+        let version = out.and_then(Result::ok).filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned());
         if let Some(why) = mismatch(tool, wanted.as_deref(), version.as_deref().unwrap_or("")) {
             s.kind = StepKind::Skip(why);
             return i + 1;
@@ -472,6 +473,16 @@ mod tests {
         assert_eq!(mismatch("node", Some("22"), "").as_deref(), Some("host node version unknown"), "no node on the host");
         assert_eq!(mismatch("rust", Some("stable"), ""), None, "a channel: any host toolchain");
         assert_eq!(mismatch("rust", Some("1.80"), "rustc 1.97.1 (8bab26f4f 2026-07-14)").as_deref(), Some("host rust 1.97.1 != 1.80"));
+    }
+
+    /// A setup action lkc can't check on this host (java, dotnet, ruby, …) is skipped, and nothing after it runs: the
+    /// host's own toolchain, if any, would stand in for the pinned one unseen.
+    #[test]
+    fn an_unknown_setup_action_on_a_native_leg_is_skipped() {
+        let src = "on: pull_request\njobs:\n  mac:\n    runs-on: macos-latest\n    steps:\n      - uses: actions/setup-java@v4\n        with:\n          java-version: 21\n      - run: java -version\n";
+        let mut leg = workflow::legs(".github/workflows/ci.yml", src, &[], &workflow::pr_ctx("abc", "acme/app", "f", Map::new())).remove(0);
+        assert_eq!(check_toolchains(&mut leg, "."), 1, "the steps after it are not run");
+        assert_eq!(leg.steps[0].kind, StepKind::Skip("host java version unknown".into()));
     }
 
     #[test]

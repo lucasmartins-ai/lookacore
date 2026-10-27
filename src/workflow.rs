@@ -39,7 +39,8 @@ pub struct Step {
     /// `if:` and `with:` read.
     pub warnings: Vec<String>,
     /// The toolchain a setup action pins, `(tool, version)`: node, python, go or rust, the version `None` when it is
-    /// given in a way lkc can't read. A Docker leg has it as its image; a native leg checks the host against it.
+    /// given in a way lkc can't read; any other `actions/setup-*` (java, dotnet, …) as its name, the version `None`. A
+    /// Docker leg has it as its image; a native leg checks the host against it.
     pub setup: Option<(String, Option<String>)>,
 }
 
@@ -414,9 +415,9 @@ fn toolchain(uses: &str, with: &Value, cx: &Ctx) -> Option<Option<String>> {
     Some(version.and_then(|v| image_for(repo, &v)))
 }
 
-/// `Step::setup` of a `uses:` step: `None` for any other action, and for a setup action given no version (it uses what
-/// is on PATH). The version is `None` when lkc can't read it: an expression it can't evaluate, a `*-version-file`.
-/// Missing secrets and vars in it are noted in `warn`.
+/// `Step::setup` of a `uses:` step: `None` for any other action, and for a node, python, go or rust setup given no
+/// version (it uses what is on PATH). The version is `None` when lkc can't read it: an expression it can't evaluate, a
+/// `*-version-file`, any version of another `actions/setup-*`. Missing secrets and vars in it are noted in `warn`.
 fn pinned(uses: &str, with: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Option<(String, Option<String>)> {
     let (name, git_ref) = uses.split_once('@').unwrap_or((uses, ""));
     let name = name.to_ascii_lowercase();
@@ -425,7 +426,7 @@ fn pinned(uses: &str, with: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Option<
         "actions/setup-python" => ("python", "python-version"),
         "actions/setup-go" => ("go", "go-version"),
         "dtolnay/rust-toolchain" | "actions-rs/toolchain" => ("rust", "toolchain"),
-        _ => return None,
+        n => return n.strip_prefix("actions/setup-").map(|tool| (tool.to_string(), None)),
     };
     let version = match (&with[key], &with[format!("{key}-file").as_str()]) {
         (Value::String(v), _) => expr::interpolate_warn(v, cx, warn).ok(),
