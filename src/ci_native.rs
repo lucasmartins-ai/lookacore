@@ -151,7 +151,11 @@ impl Host for TempDir {
     /// The script goes to a 0600 file and the shell's command line is GitHub's with `{0}` that file, so the script,
     /// secrets substituted into it, never shows up in `ps`. Output goes to a file too: a background process that
     /// holds it open can't hang the step.
-    fn exec(&self, n: usize, script: &str, shell: &str, wd: &str, env: &BTreeMap<String, String>) -> Result<(Option<i32>, Vec<u8>, bool), String> {
+    fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    fn exec(&self, n: usize, script: &str, shell: &str, wd: &str, env: &BTreeMap<String, String>, until: Instant) -> Result<(Option<i32>, Vec<u8>, bool), String> {
         let (file, out) = (format!("{}/step{n}", self.gh), format!("{}/out{n}", self.gh));
         let create = |p: &str| std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).map_err(|e| format!("{p}: {e}"));
         create(&file)?.write_all(script.as_bytes()).map_err(|e| format!("{file}: {e}"))?;
@@ -172,8 +176,12 @@ impl Host for TempDir {
         // ponytail: polls every 10 ms; holding the child unreaped is what makes the kill below safe from pid reuse
         let (status, timed_out) = loop {
             match child.try_wait() {
-                Ok(None) if Instant::now() >= self.deadline => {
-                    kill_group(self.leader.id()); // the leg ends here: its leader goes too
+                Ok(None) if Instant::now() >= until => {
+                    // ponytail: past the step's own timeout only its shell is killed, so the leg can go on (continue-on-error);
+                    // what it started lives on in the group until the leg ends. A runner kills the step's process tree.
+                    if until >= self.deadline {
+                        kill_group(self.leader.id()); // the leg ends here: its leader goes too
+                    }
                     let _ = child.kill(); // and a step that left the group (setsid), or this would wait for it
                     break (child.wait(), true);
                 }
@@ -553,7 +561,7 @@ mod tests {
         let host = TempDir::new(dir, Instant::now() + Duration::from_secs(1)).unwrap();
         let t = Instant::now();
         // perl: macOS has no setsid(1)
-        let (code, _, timed_out) = host.exec(1, "exec perl -MPOSIX -e 'POSIX::setsid(); sleep 20'", "bash -e {0}", &host.ws, &BTreeMap::new()).unwrap();
+        let (code, _, timed_out) = host.exec(1, "exec perl -MPOSIX -e 'POSIX::setsid(); sleep 20'", "bash -e {0}", &host.ws, &BTreeMap::new(), host.deadline).unwrap();
         assert!(timed_out && code.is_none(), "{code:?} {timed_out}");
         assert!(t.elapsed() < Duration::from_secs(10), "waited for the step past the deadline: {:?}", t.elapsed());
     }

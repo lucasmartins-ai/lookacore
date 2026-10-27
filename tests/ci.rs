@@ -73,7 +73,7 @@ fn run_id(name: &str) -> String {
 
 fn run(name: &str, steps: &[&str], env: &[(&str, &str)]) -> Step {
     let env = env.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-    Step { name: name.into(), id: None, env_keys: vec![], line: 1, kind: StepKind::Run { script: steps.join("\n"), shell: "bash -e {0}".into(), wd: None, env }, continue_on_error: false, warnings: vec![], taint: vec![], setup: None }
+    Step { name: name.into(), id: None, env_keys: vec![], line: 1, kind: StepKind::Run { script: steps.join("\n"), shell: "bash -e {0}".into(), wd: None, env }, continue_on_error: false, timeout: None, warnings: vec![], taint: vec![], setup: None }
 }
 
 fn statuses(r: &ci_run::LegResult) -> Vec<&str> {
@@ -1061,6 +1061,25 @@ fn an_env_key_after_a_stood_in_action_is_unknown() {
     let unknown = |from: &str| vec![(json!("skipped"), json!(format!("if: unknown locally (env.CARGO_TERM_COLOR may come from {from})")))];
     let (first, then) = (unknown("dtolnay/rust-toolchain@stable"), unknown("dtolnay/rust-toolchain@stable; env.CARGO_TERM_COLOR may come from gated by an env the action exports"));
     assert_eq!((code, step_at(&v, 1), step_at(&v, 3), step_at(&v, 4)[0].0.clone()), (2, first, then, json!("passed")), "{v}");
+    done(&dir, &home);
+}
+
+/// A step's own `timeout-minutes` (whole minutes, as GitHub's runner truncates it) fails it as a timeout, though the
+/// job has time left: the leg stops there, unless the step continues on error, which GitHub's runner applies to a
+/// timeout too. Takes a minute.
+#[test]
+fn a_steps_own_timeout_fails_it() {
+    if !native_only() {
+        return;
+    }
+    let job = |name: &str, extra: &str| format!("  {name}:\n    runs-on: macos-latest\n    steps:\n      - run: sleep 90\n        timeout-minutes: 1.9\n{extra}      - run: echo after\n");
+    let wf = format!("on: pull_request\njobs:\n{}{}", job("hard", ""), job("coe", "        continue-on-error: true\n"));
+    let (dir, home) = wf_repo("steptimeout", &wf);
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    let legs: Vec<_> = v["legs"].as_array().unwrap().iter().map(|l| (l["reason"].clone(), l["steps"][0]["status"].clone(), l["steps"][0]["reason"].clone(), l["steps"][1]["status"].clone())).collect();
+    let row = |after: &str| (Value::Null, json!("failed"), json!("timeout"), json!(after));
+    assert_eq!((code, legs), (1, vec![row("not-run"), row("passed")]), "{v}");
+    assert!(v["legs"][0]["steps"][0]["durationMs"].as_u64().is_some_and(|d| (59_000..80_000).contains(&d)), "{v}");
     done(&dir, &home);
 }
 

@@ -442,6 +442,7 @@ fn setup(top: &Path, sha: &str, leg: &Leg, out: &mut LegResult, at: &Container, 
 
 /// One `run:` step. The script goes to `/tmp/gh/step<n>` and the shell's command line is GitHub's, `{0}` being that
 /// file, so neither the script nor its env shows up in `ps`. (exit code, stdout and stderr together, timed out)
+/// Until `deadline`, the leg's or the step's own: past the step's, the process inside goes on until the container does.
 fn exec(c: &str, n: usize, script: &str, shell: &str, wd: &str, env: &EnvFile, deadline: Instant) -> Result<(Option<i32>, Vec<u8>, bool), String> {
     let file = format!("/tmp/gh/step{n}");
     if let Err(e) = feed(Command::new("docker").args(["exec", "-i", c, "cp", "/dev/stdin", &file]), script.as_bytes(), deadline) {
@@ -484,8 +485,12 @@ impl Host for Container<'_> {
         ["/work", "Linux", "ARM64", "/tmp/gh", "/tmp/runner"]
     }
 
-    fn exec(&self, n: usize, script: &str, shell: &str, wd: &str, env: &BTreeMap<String, String>) -> Result<(Option<i32>, Vec<u8>, bool), String> {
-        EnvFile::new(self.tmp, env).and_then(|f| exec(self.c, n, script, shell, wd, &f, self.deadline))
+    fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    fn exec(&self, n: usize, script: &str, shell: &str, wd: &str, env: &BTreeMap<String, String>, until: Instant) -> Result<(Option<i32>, Vec<u8>, bool), String> {
+        EnvFile::new(self.tmp, env).and_then(|f| exec(self.c, n, script, shell, wd, &f, until))
     }
 
     fn read(&self, path: &str) -> String {

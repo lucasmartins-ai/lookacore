@@ -55,6 +55,8 @@ pub struct Step {
     pub line: usize,
     pub kind: StepKind,
     pub continue_on_error: bool,
+    /// its own `timeout-minutes`, whole minutes as GitHub's runner reads it: past it the step fails as a timeout
+    pub timeout: Option<std::time::Duration>,
     /// `secret X was empty` for each `secrets.X` the leg's secrets lack, and `var X was empty` for each `vars.X` its vars
     /// lack, in what this step runs (its `if:`, script, `working-directory`, or its env, which includes the workflow's
     /// and job's, and the job's `if:`); the empty substitution is kept. A step that runs nothing has only the secrets and
@@ -584,12 +586,23 @@ struct Scope<'a> {
     actions: &'a [&'static str], // `cond`'s
 }
 
-/// What `step_kind` finds besides the kind: the step's own warnings, `Step::taint`, `Step::continue_on_error`.
+/// What `step_kind` finds besides the kind: the step's own warnings, `Step::taint`, `Step::continue_on_error` and
+/// `Step::timeout`.
 #[derive(Default)]
 struct Found {
     warn: Vec<String>,
     taint: Vec<String>,
     continue_on_error: bool,
+    timeout: Option<std::time::Duration>,
+}
+
+/// A `run:` step's `continue-on-error` or `timeout-minutes` as text; `Err` when it reads what lkc doesn't know, as
+/// whether the step's failure fails the job, or when it times out, is unknown then: `<field> unknown locally (…)`.
+fn field(s: &Value, key: &str, cx: &Ctx, warn: &mut Vec<String>) -> Result<Option<String>, String> {
+    let Some(t) = s[key].as_str() else { return Ok(None) };
+    let mut unknown = vec![];
+    let v = ex(expr::interpolate_known(t, cx, warn, &mut unknown))?;
+    if unknown.is_empty() { Ok(Some(v.trim().to_string())) } else { Err(format!("{key} unknown locally ({})", unknown.join("; "))) }
 }
 
 /// `Err` is the reason to report. The step's own `env:` is in the `env` context of everything it evaluates, its `if:`
@@ -605,13 +618,10 @@ fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, f: &mut Found) -> Result<StepKind,
         return if is_noop(u) { Ok(StepKind::Noop) } else { Err(format!("unsupported-uses: {u}")) };
     }
     let Some(run) = s["run"].as_str() else { return Err("unsupported-step: neither run nor uses".into()) };
-    if let Some(c) = s["continue-on-error"].as_str() {
-        let mut unknown = vec![];
-        f.continue_on_error = ex(expr::interpolate_known(c, cx, &mut f.warn, &mut unknown))?.trim() == "true";
-        if !unknown.is_empty() {
-            return Err(format!("continue-on-error unknown locally ({})", unknown.join("; ")));
-        }
-    }
+    f.continue_on_error = field(s, "continue-on-error", cx, &mut f.warn)?.is_some_and(|c| c == "true");
+    // GitHub's runner truncates it to whole minutes; 0 or less, or what isn't a number, is no timeout
+    let minutes = field(s, "timeout-minutes", cx, &mut f.warn)?.and_then(|t| t.parse::<f64>().ok()).map(f64::trunc);
+    f.timeout = minutes.filter(|m| *m >= 1.0).map(|m| std::time::Duration::from_secs((m.min(1e6) as u64) * 60));
     let env = cx.env.clone();
     let script = ex(expr::interpolate_known(run, cx, &mut f.warn, &mut f.taint))?;
     let wd = match s["working-directory"].as_str().or(sc.wd) {
@@ -681,7 +691,7 @@ fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<Str
     };
     let warnings = merged(&kind, sc.warn, f.warn);
     let env_keys = s["env"].as_object().map_or(vec![], |m| m.keys().cloned().collect());
-    Step { name, id: s["id"].as_str().map(str::to_string), env_keys, line, kind, continue_on_error: f.continue_on_error, warnings, taint: f.taint, setup }
+    Step { name, id: s["id"].as_str().map(str::to_string), env_keys, line, kind, continue_on_error: f.continue_on_error, timeout: f.timeout, warnings, taint: f.taint, setup }
 }
 
 /// `w` in `to`, once.
@@ -737,7 +747,7 @@ pub fn plan_late(s: &Step, so_far: &SoFar) -> Step {
     let sc = Scope { cx: &cx, warn: &l.warn, shell: l.shell.as_deref(), wd: l.wd.as_deref(), actions: &l.actions };
     let mut f = Found::default();
     let kind = step_kind(&l.step, &sc, &cx, &mut f).unwrap_or_else(StepKind::Skip);
-    Step { warnings: merged(&kind, &l.warn, f.warn), kind, taint: f.taint, continue_on_error: f.continue_on_error, ..s.clone() }
+    Step { warnings: merged(&kind, &l.warn, f.warn), kind, taint: f.taint, continue_on_error: f.continue_on_error, timeout: f.timeout, ..s.clone() }
 }
 
 struct Planner<'a> {
@@ -1419,6 +1429,20 @@ mod tests {
         assert_eq!((l.image.as_deref(), &l.steps[1].setup), (Some("node:22-bookworm"), &node(Some("22"))));
         let l = wf("run: echo NODE=20 >> \"$GITHUB_ENV\"");
         assert_eq!((l.at, l.reason.as_deref(), &l.steps[1].setup), (Where::NotRun, Some("needs-image"), &node(None)));
+    }
+
+    /// A step's `timeout-minutes` is whole minutes, as GitHub's runner truncates it; 0 is none. One that reads what lkc
+    /// doesn't know leaves the step out, and one `$GITHUB_ENV` decides is read when the step is reached.
+    #[test]
+    fn a_steps_timeout_is_whole_minutes() {
+        let src = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        t: [3]\n    steps:\n      - run: a\n        timeout-minutes: 1.9\n      - run: b\n        timeout-minutes: 0\n      - run: c\n        timeout-minutes: ${{ matrix.t }}\n      - run: d\n        timeout-minutes: ${{ github.event.number }}\n      - run: e\n        timeout-minutes: ${{ env.T }}\n";
+        let s = plan_of(src).remove(0).steps;
+        let min = |m: u64| Some(std::time::Duration::from_secs(m * 60));
+        assert_eq!((s[0].timeout, s[1].timeout, s[2].timeout), (min(1), None, min(3)));
+        assert_eq!(s[3].kind, StepKind::Skip("timeout-minutes unknown locally (github.event.number is null here)".into()));
+        let e = plan_late(&s[4], &SoFar { env: [("T".to_string(), "4".to_string())].into(), ..SoFar::default() });
+        assert!(matches!((&s[4].kind, &e.kind), (StepKind::Late(_), StepKind::Run { .. })), "{:?}", e.kind);
+        assert_eq!(e.timeout, min(4));
     }
 
     /// A step whose `if:` is false here is false on GitHub too (`Off`): GitHub skips it, so `steps.<id>` reads `skipped`,

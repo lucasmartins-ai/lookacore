@@ -19,9 +19,11 @@ pub trait Host {
     /// `GITHUB_WORKSPACE`, `RUNNER_OS`, `RUNNER_ARCH`, the dir that holds the step scripts and `$GITHUB_*` files, and
     /// `RUNNER_TEMP`, a dir of the leg's own.
     fn runner(&self) -> [&str; 5];
-    /// Runs `script` as step `n` in `wd`, by `shell`, GitHub's command line with `{0}` for the script's file, until the
-    /// leg's deadline. (exit code, stdout and stderr together, timed out)
-    fn exec(&self, n: usize, script: &str, shell: &str, wd: &str, env: &BTreeMap<String, String>) -> Result<(Option<i32>, Vec<u8>, bool), String>;
+    /// The leg's deadline.
+    fn deadline(&self) -> Instant;
+    /// Runs `script` as step `n` in `wd`, by `shell`, GitHub's command line with `{0}` for the script's file, until
+    /// `until`, the leg's deadline or the step's own, sooner. (exit code, stdout and stderr together, timed out)
+    fn exec(&self, n: usize, script: &str, shell: &str, wd: &str, env: &BTreeMap<String, String>, until: Instant) -> Result<(Option<i32>, Vec<u8>, bool), String>;
     /// A file a step wrote; "" when it wrote none.
     fn read(&self, path: &str) -> String;
     /// PATH before any `$GITHUB_PATH` entry.
@@ -152,7 +154,11 @@ pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Pa
         };
         let (n, t) = (i + 1, Instant::now());
         let wd = Path::new(host.runner()[0]).join(wd.as_deref().unwrap_or("")).display().to_string();
-        let ran = host.exec(n, script, shell, &wd, &carried.env_for(host, leg, sha, n, &so_far.env, env, &step.env_keys));
+        // its own `timeout-minutes` fails the step, which continue-on-error still covers (GitHub's runner applies it to a
+        // timeout too); the leg's deadline ends the leg whatever the step says
+        let end = host.deadline();
+        let until = step.timeout.map_or(end, |d| (t + d).min(end));
+        let ran = host.exec(n, script, shell, &wd, &carried.env_for(host, leg, sha, n, &so_far.env, env, &step.env_keys), until);
         r.duration_ms = t.elapsed().as_millis() as u64;
         let (mut timed_out, mut outputs) = (false, Map::new());
         let ok = match ran {
@@ -161,7 +167,8 @@ pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Pa
                 false
             }
             Ok((code, bytes, timeout)) => {
-                (r.exit_code, timed_out, r.timed_out) = (code, timeout, timeout);
+                let leg_out = timeout && until >= end; // the leg's time ran out, not only the step's
+                (r.exit_code, timed_out, r.timed_out) = (code, leg_out, leg_out);
                 match safe::write(&logs.join(format!("{n}.log")), mask(&String::from_utf8_lossy(&bytes), masks).as_bytes()) {
                     Ok(()) => r.log = Some(format!(".looka/ci/{}/{key}/{n}.log", &sha[..12])),
                     Err(e) => r.reason = Some(e),
@@ -210,6 +217,48 @@ pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host whose `slow` script runs until it is stopped, at `until`; it notes how far off each step's `until` was.
+    struct Fake {
+        end: Instant,
+        until: std::cell::RefCell<Vec<u64>>,
+    }
+
+    impl Host for Fake {
+        fn runner(&self) -> [&str; 5] {
+            ["/w", "Linux", "ARM64", "/gh", "/t"]
+        }
+        fn deadline(&self) -> Instant {
+            self.end
+        }
+        fn exec(&self, _: usize, script: &str, _: &str, _: &str, _: &BTreeMap<String, String>, until: Instant) -> Result<(Option<i32>, Vec<u8>, bool), String> {
+            self.until.borrow_mut().push(until.saturating_duration_since(Instant::now()).as_secs().div_ceil(60));
+            Ok(if script == "slow" { (None, vec![], true) } else { (Some(0), vec![], false) })
+        }
+        fn read(&self, _: &str) -> String {
+            String::new()
+        }
+        fn base_path(&self) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    /// A step runs until its own `timeout-minutes` or the leg's deadline, sooner. Past its own, it fails as a timeout
+    /// and the leg goes on under its continue-on-error; past the leg's, the leg ends (`timed_out`, the leg's reason).
+    #[test]
+    fn a_step_runs_until_its_own_timeout_or_the_legs() {
+        let src = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: slow\n        timeout-minutes: 2\n        continue-on-error: true\n      - run: fast\n      - run: slow\n        timeout-minutes: 90\n      - run: fast\n";
+        let leg = workflow::legs(".github/workflows/ci.yml", src, &[], &workflow::pr_ctx(&"a".repeat(40), "acme/app", "f", "main", "", Map::new())).remove(0);
+        let logs = std::env::temp_dir().join(format!("lkc-steps-{}", std::process::id()));
+        std::fs::create_dir_all(&logs).unwrap();
+        let host = Fake { end: Instant::now() + std::time::Duration::from_secs(60 * 60), until: Default::default() };
+        let mut out = crate::ci_run::planned(&leg, &[]);
+        run(&host, &leg, &mut out, &"a".repeat(40), &logs, "k", &[]);
+        let _ = std::fs::remove_dir_all(&logs);
+        let got: Vec<_> = out.steps.iter().map(|s| (s.status.as_str(), s.reason.as_deref(), s.timed_out)).collect();
+        assert_eq!(got, [("failed", Some("timeout"), false), ("passed", None, false), ("failed", Some("timeout"), true), ("not-run", None, false)]);
+        assert_eq!((host.until.into_inner(), out.reason.as_deref()), (vec![2, 60, 60], Some("timeout")), "minutes to each step's until");
+    }
 
     #[test]
     fn file_commands_read_both_formats() {
