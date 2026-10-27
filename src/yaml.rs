@@ -1,9 +1,11 @@
 //! Just enough YAML for CI workflow files: block maps and sequences, plain scalars (multi-line ones folded) and
-//! one-line quoted ones, `|`/`>` block scalars (as values and as items), one-level flow `[a, b]` / `{a: b}`, comments,
-//! a `...` document end. Everything becomes a JSON value (scalars stay strings). A line it can't read makes the whole
-//! parse `Null`, never a shorter document: `lkc ci` would otherwise plan fewer steps and jobs than GitHub runs, and pass.
-// ponytail: no anchors, aliases, tags, multi-document, multi-line quoted scalars or nested flow; workflows rarely use
-// them, and `lkc ci` reports a workflow it can't parse as `unsupported-yaml`. Upgrade path: a YAML crate.
+//! one-line quoted ones, `|`/`>` block scalars (as values and as items, with a chomping indicator), one-level flow
+//! `[a, b]` / `{a: b}`, comments, a `---` document start and a `...` document end. Everything becomes a JSON value
+//! (scalars stay strings). What it can't read makes the whole parse `Null`, never a shorter document or a wrong value:
+//! `lkc ci` would otherwise plan other steps and jobs than GitHub runs, and pass.
+// ponytail: no anchors, aliases, tags, multi-document, multi-line quoted scalars, nested flow or compact sequences,
+// indentation indicators; block scalars keep no trailing newline whatever their chomping. Workflows rarely use them,
+// and `lkc ci` reports a workflow it can't parse as `unsupported-yaml`. Upgrade path: a YAML crate.
 
 use serde_json::{Map, Value};
 
@@ -27,16 +29,34 @@ fn strip_comment(s: &str) -> &str {
     s.trim_end()
 }
 
+/// A `---` or `...` document marker: at column 0, a comment after it at most.
+fn marker(raw: &str, m: &str) -> bool {
+    raw.starts_with(m) && strip_comment(raw) == m
+}
+
 pub fn parse(src: &str) -> Value {
-    let lines: Vec<Line> = src
-        .lines()
-        .take_while(|raw| raw.trim_end() != "...") // the end of the document
+    let raws: Vec<&str> = src.lines().collect();
+    // `...` ends the document; anything but blanks and comments after it is another one
+    let end = raws.iter().position(|r| marker(r, "...")).unwrap_or(raws.len());
+    if raws.iter().skip(end + 1).any(|r| !strip_comment(r.trim_start()).is_empty()) {
+        return Value::Null;
+    }
+    let lines: Vec<Line> = raws[..end]
+        .iter()
         .map(|raw| {
             let ind = raw.len() - raw.trim_start().len();
             Line { ind, text: strip_comment(raw.trim_start()).to_string(), raw }
         })
         .collect();
     let mut i = 0;
+    skip_blank(&lines, &mut i);
+    if lines.get(i).is_some_and(|l| marker(l.raw, "---")) {
+        i += 1; // the document's start
+    }
+    // a second document (GitHub reads one), or content after the marker on its line
+    if lines[i..].iter().any(|l| l.raw.starts_with("---") && (l.raw.trim_end() == "---" || l.raw[3..].starts_with([' ', '\t']))) {
+        return Value::Null;
+    }
     skip_blank(&lines, &mut i);
     if i >= lines.len() {
         return Value::Null;
@@ -45,11 +65,17 @@ pub fn parse(src: &str) -> Value {
     let v = block(&lines, &mut i, ind);
     skip_blank(&lines, &mut i);
     // a line none of the rules below took is one they misread: everything after it would be missing
-    if i < lines.len() { Value::Null } else { v }
+    if i != lines.len() { Value::Null } else { v }
+}
+
+/// What a rule returns for what it can't read: `parse` then gives `Null`, as every rule stops at `i` past the end.
+fn fail(lines: &[Line], i: &mut usize) -> Value {
+    *i = lines.len() + 1;
+    Value::Null
 }
 
 fn skip_blank(lines: &[Line], i: &mut usize) {
-    while *i < lines.len() && (lines[*i].text.is_empty() || lines[*i].text == "---") {
+    while *i < lines.len() && lines[*i].text.is_empty() {
         *i += 1;
     }
 }
@@ -81,7 +107,9 @@ fn seq(lines: &[Line], i: &mut usize, ind: usize) -> Value {
         }
         let rest = lines[*i].text[1..].trim_start().to_string();
         let item_ind = ind + (lines[*i].text.len() - rest.len());
-        if rest.is_empty() {
+        if is_item(&rest) {
+            return fail(lines, i); // `- - x`, a compact nested sequence
+        } else if rest.is_empty() {
             *i += 1;
             skip_blank(lines, i);
             let child = lines.get(*i).map_or(ind + 2, |l| l.ind);
@@ -127,7 +155,7 @@ fn map(lines: &[Line], i: &mut usize, ind: usize, mut first: Option<String>) -> 
         let Some((k, v)) = key_value(&text) else { break };
         *i += 1;
         let value = if v.starts_with('|') || v.starts_with('>') {
-            block_scalar(lines, i, ind, v.starts_with('>'))
+            block_scalar(lines, i, ind, &v)
         } else if v.is_empty() {
             skip_blank(lines, i);
             match lines.get(*i) {
@@ -143,13 +171,22 @@ fn map(lines: &[Line], i: &mut usize, ind: usize, mut first: Option<String>) -> 
     Value::Object(out)
 }
 
-fn block_scalar(lines: &[Line], i: &mut usize, ind: usize, folded: bool) -> Value {
+/// The `|` or `>` scalar whose `header` ends a line at indentation `ind`: the deeper lines after it, at the indentation
+/// of the first. A header with an indentation indicator (`|2`) or anything but a chomping indicator fails the parse,
+/// and so does a line less indented than the first.
+fn block_scalar(lines: &[Line], i: &mut usize, ind: usize, header: &str) -> Value {
+    if !matches!(&header[1..], "" | "-" | "+") {
+        return fail(lines, i);
+    }
     let mut body: Vec<&str> = vec![];
     let mut base = None;
     while *i < lines.len() && (lines[*i].raw.trim().is_empty() || lines[*i].ind > ind) {
         let raw = lines[*i].raw;
         if !raw.trim().is_empty() {
             let b = *base.get_or_insert(lines[*i].ind);
+            if lines[*i].ind < b {
+                return fail(lines, i); // YAML ends the scalar there, on a line nothing else can read
+            }
             body.push(raw.get(b..).unwrap_or(raw.trim_start()));
         } else {
             body.push("");
@@ -159,7 +196,27 @@ fn block_scalar(lines: &[Line], i: &mut usize, ind: usize, folded: bool) -> Valu
     while body.last() == Some(&"") {
         body.pop();
     }
-    Value::String(if folded { body.join(" ") } else { body.join("\n") })
+    if header.starts_with('|') {
+        return Value::String(body.join("\n"));
+    }
+    // folded: a break between two lines that start with text is a space, or a `\n` per blank line between them; next
+    // to a more-indented line, every break stays
+    let (mut out, mut prev, mut blanks) = (String::new(), None::<&str>, 0);
+    for l in body {
+        if l.is_empty() {
+            blanks += 1;
+            continue;
+        }
+        out += &match prev {
+            Some(p) if !p.starts_with([' ', '\t']) && !l.starts_with([' ', '\t']) && blanks == 0 => " ".to_string(),
+            Some(p) if !p.starts_with([' ', '\t']) && !l.starts_with([' ', '\t']) => "\n".repeat(blanks),
+            Some(_) => "\n".repeat(blanks + 1),
+            None => "\n".repeat(blanks),
+        };
+        out += l;
+        (prev, blanks) = (Some(l), 0);
+    }
+    Value::String(out)
 }
 
 /// The scalar that starts with `first` (a `|`/`>` block scalar's header, too) and, when it is plain, goes on over the
@@ -169,7 +226,7 @@ fn block_scalar(lines: &[Line], i: &mut usize, ind: usize, folded: bool) -> Valu
 fn plain(lines: &[Line], i: &mut usize, min: usize, first: &str) -> Value {
     if first.starts_with(['|', '>']) {
         // not plain: a block scalar (`- |`), whose lines sit deeper than what holds it
-        return block_scalar(lines, i, min.saturating_sub(1), first.starts_with('>'));
+        return block_scalar(lines, i, min.saturating_sub(1), first);
     }
     let mut s = first.to_string();
     let (mut j, mut gap) = (*i, 0);
@@ -249,11 +306,54 @@ mod tests {
         assert_eq!(y["b"], "1");
     }
 
-    /// `...` ends the document: what follows it is not read.
+    /// `...` ends the document, a block scalar too; only blanks and comments may follow it.
     #[test]
     fn a_document_end_marker_ends_the_document() {
         assert_eq!(parse("a: 1\n...\n"), serde_json::json!({"a": "1"}));
-        assert_eq!(parse("a: 1\nb: |\n  x\n...\n  not: read\n"), serde_json::json!({"a": "1", "b": "x"}));
+        assert_eq!(parse("a: 1\nb: |\n  x\n...\n  # not read\n"), serde_json::json!({"a": "1", "b": "x"}));
+        assert_eq!(parse("a: 1\nb: |\n  x\n...\n  not: read\n"), Value::Null, "a document lkc doesn't read");
+    }
+
+    /// Folded scalars fold as YAML does: a break between two lines that start with text is a space, or one `\n` per
+    /// blank line between them; a more-indented line keeps every break around it.
+    #[test]
+    fn folded_scalars_keep_the_breaks_yaml_keeps() {
+        let y = parse("run: >\n  docker run\n    --rm\n    image\nb: 1\n");
+        assert_eq!(y["run"], "docker run\n  --rm\n  image", "GitHub runs `docker run` alone");
+        assert_eq!(parse("a: >\n  one\n  two\n\n  three\n\n\n  four\n")["a"], "one two\nthree\n\nfour");
+        assert_eq!(parse("a:\n  - >\n    p\n\n    q\n")["a"][0], "p\nq");
+        let y = parse("a: >-\n\n  folded\n  line\n\n  next\n  line\n    * bullet\n\n    * list\n    * lines\n\n  last\n  line\n");
+        assert_eq!(y["a"], "\nfolded line\nnext line\n  * bullet\n\n  * list\n  * lines\n\nlast line", "the YAML spec's example");
+    }
+
+    /// A block scalar header is `|` or `>` and a chomping indicator at most; `|-`, `>+` and a comment after it are read.
+    #[test]
+    fn block_scalar_headers_with_a_chomping_indicator_are_read() {
+        assert_eq!(parse("a: |-\n  x\n  y\nb: >+ # c\n  z\n"), serde_json::json!({"a": "x\ny", "b": "z"}));
+        assert_eq!(parse("a: 1\n... # end\n"), serde_json::json!({"a": "1"}));
+        assert_eq!(parse("--- # one document\na: 1\n...\n# after\n\n"), serde_json::json!({"a": "1"}));
+    }
+
+    /// What this parser can't read makes the whole parse fail, never a wrong value: an indentation indicator (`|2`), a
+    /// header with anything else, a block scalar line less indented than its first, a nested compact sequence
+    /// (`- - x`), a document after `...` or `---` (GitHub reads one).
+    #[test]
+    fn what_it_cannot_read_is_null_not_a_wrong_value() {
+        for src in [
+            "a:\n  - |2\n      indented\n    base\nb: 1\n",
+            "a: >1\n x\nb: 1\n",
+            "a: |2-\nb: 1\n",
+            "a:\n  - |foo\n    bar\nb: 1\n",
+            "a: |\n    four\n  two\nb: 1\n",
+            "a:\n  - - |\n      one\n    - two\n  - three\nb: 1\n",
+            "a:\n  - - x\nb: 1\n",
+            "a: 1\n...\nb: 2\n",
+            "a: 1\n...\n---\nb: 2\n",
+            "a: 1\n---\nb: 2\n",
+            "a: |\n  x\n---\nb: 2\n",
+        ] {
+            assert_eq!(parse(src), Value::Null, "{src:?}");
+        }
     }
 
     /// What this parser can't read makes the whole parse fail, never a shorter document: a multi-line quoted scalar,
