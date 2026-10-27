@@ -338,13 +338,21 @@ fn env_of(raw: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Result<Ctx, String> 
     Ok(out)
 }
 
-/// A matrix value, which may itself be an expression (`os: ${{ fromJSON(...) }}`).
+/// `<what> unknown locally: <fields>`, the fields from `expr`'s notes (`github.event.x is null here`, `secret X missing`).
+fn unknown_locally(what: &str, notes: &[String]) -> String {
+    format!("{what} unknown locally: {}", notes.iter().map(|n| n.strip_suffix(" is null here").unwrap_or(n)).collect::<Vec<_>>().join(", "))
+}
+
+/// A matrix value, which may itself be an expression (`os: ${{ fromJSON(...) }}`). One that reads what lkc doesn't know
+/// is `matrix unknown locally: <field>`: GitHub's legs may be others, so none is guessed.
 fn resolve(v: &Value, cx: &Ctx) -> Result<Value, String> {
     let Some(s) = v.as_str() else { return Ok(v.clone()) };
-    ex(match expr::wrapped(s) {
-        Some(e) => expr::eval(e, cx),
-        None => expr::interpolate(s, cx).map(Value::String),
-    })
+    let mut unknown = vec![];
+    let v = ex(match expr::wrapped(s) {
+        Some(e) => expr::eval_value(e, cx, &mut vec![], &mut unknown),
+        None => expr::interpolate_known(s, cx, &mut vec![], &mut unknown).map(Value::String),
+    })?;
+    if unknown.is_empty() { Ok(v) } else { Err(unknown_locally("matrix", &unknown)) }
 }
 
 type Combo = Vec<(String, Value)>;
@@ -403,11 +411,17 @@ fn expand(m: &Value, order: &[String], cx: &Ctx) -> Result<Vec<Combo>, String> {
     Ok(combos)
 }
 
-/// The `runs-on` of one leg; `Err` is the reason to report.
+/// The `runs-on` of one leg; `Err` is the reason to report, `runs-on unknown locally: <field>` for one that reads what lkc
+/// doesn't know.
 fn runs_on(job: &Value, cx: &Ctx) -> Result<String, String> {
+    let label = |s: &str| {
+        let mut unknown = vec![];
+        let r = ex(expr::interpolate_known(s, cx, &mut vec![], &mut unknown))?;
+        if unknown.is_empty() { Ok(r) } else { Err(unknown_locally("runs-on", &unknown)) }
+    };
     match &job["runs-on"] {
-        Value::String(s) => ex(expr::interpolate(s, cx)),
-        Value::Array(a) if a.len() == 1 => ex(expr::interpolate(&expr::text(&a[0]), cx)),
+        Value::String(s) => label(s),
+        Value::Array(a) if a.len() == 1 => label(&expr::text(&a[0])),
         Value::Null => Err(match job["uses"].as_str() {
             Some(u) => format!("unsupported-uses: {u}"), // a reusable workflow
             None => "unsupported-runs-on: none".into(),
@@ -902,11 +916,33 @@ mod tests {
         assert_eq!(u20.at, Where::Docker);
     }
 
+    /// `plan_of` with `github.event.repository.private` known.
+    fn plan_private(src: &str, private: bool) -> Vec<Leg> {
+        let mut cx = pr_ctx("abc123", "acme/app", "feature", "main", "", Map::new());
+        cx.github.get_mut("event").unwrap()["repository"]["private"] = private.into();
+        legs(".github/workflows/ci.yml", src, &[], &cx)
+    }
+
     #[test]
     fn matrix_from_a_fromjson_expression() {
-        let l = plan_of(FROMJSON);
+        let l = plan_private(FROMJSON, false);
         let got: Vec<_> = l.iter().map(|l| (l.matrix["os"].as_str().unwrap(), l.at)).collect();
         assert_eq!(got, [("ubuntu-latest", Where::Docker), ("windows-latest", Where::GithubOnly), ("macos-latest", Where::Native)]);
+    }
+
+    /// A matrix (`include`/`exclude` too) or `runs-on` whose expression reads what lkc doesn't know can't be planned:
+    /// GitHub's legs may be others. The job is not run, naming the field. Known, the visibility matrix plans what GitHub
+    /// does: ubuntu alone for a private repo.
+    #[test]
+    fn a_matrix_or_runs_on_that_reads_an_unknown_value_is_not_run() {
+        let at = |l: &[Leg]| l.iter().map(|l| (l.id.clone(), l.at, l.reason.clone())).collect::<Vec<_>>();
+        let not_run = |what: &str, field: &str| vec![("test".to_string(), Where::NotRun, Some(format!("{what} unknown locally: {field}")))];
+        assert_eq!(at(&plan_of(FROMJSON)), not_run("matrix", "github.event.repository.private"));
+        assert_eq!(at(&plan_private(FROMJSON, true)), [("test-ubuntu-latest".to_string(), Where::Docker, None)]);
+        let include = "on: pull_request\njobs:\n  test:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-latest]\n        include: ${{ fromJSON(github.event.pull_request.title && '[{\"os\":\"macos-latest\"}]' || '[]') }}\n    steps:\n      - run: hi\n";
+        assert_eq!(at(&plan_of(include)), not_run("matrix", "github.event.pull_request.title"));
+        let runs_on = "on: pull_request\njobs:\n  test:\n    runs-on: ${{ github.event.pull_request.title && 'macos-latest' || 'ubuntu-latest' }}\n    steps:\n      - run: hi\n";
+        assert_eq!(at(&plan_of(runs_on)), not_run("runs-on", "github.event.pull_request.title"));
     }
 
     #[test]

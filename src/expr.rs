@@ -299,7 +299,7 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
     Ok((v, lacks))
 }
 
-fn call(name: &str, args: &[Node], ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<(Value, bool), String> {
+fn call(name: &str, args: &[Node], ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>, kleene: bool) -> Result<(Value, bool), String> {
     let f = name.to_ascii_lowercase();
     let want = match f.as_str() {
         "startswith" | "contains" => 2,
@@ -309,7 +309,7 @@ fn call(name: &str, args: &[Node], ctx: &Ctx, warn: &mut Vec<String>, unknown: &
     if args.len() != want {
         return Err(format!("{name}: takes {want} argument(s)"));
     }
-    let a = args.iter().map(|n| ev(n, ctx, warn, unknown)).collect::<Result<Vec<_>, _>>()?;
+    let a = args.iter().map(|n| ev(n, ctx, warn, unknown, kleene)).collect::<Result<Vec<_>, _>>()?;
     let u = a.iter().any(|(_, u)| *u);
     let a: Vec<Value> = a.into_iter().map(|(v, _)| v).collect();
     Ok((
@@ -325,14 +325,15 @@ fn call(name: &str, args: &[Node], ctx: &Ctx, warn: &mut Vec<String>, unknown: &
     ))
 }
 
-/// A value, as GitHub computes it from lkc's values, and whether its truthiness rests on what lkc doesn't know (what,
-/// noted in `unknown`).
-fn ev(n: &Node, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<(Value, bool), String> {
+/// A value, as GitHub computes it from lkc's values, and whether it rests on what lkc doesn't know (what, noted in
+/// `unknown`): its truthiness when `kleene`, else the value itself, which an `&&` or `||` that decided its truthiness
+/// without the unknown side has not decided.
+fn ev(n: &Node, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>, kleene: bool) -> Result<(Value, bool), String> {
     Ok(match n {
         Node::Lit(v) => (v.clone(), false),
         Node::Path(p) => path(p, ctx, warn, unknown)?,
         Node::Not(x) => {
-            let (v, u) = ev(x, ctx, warn, unknown)?;
+            let (v, u) = ev(x, ctx, warn, unknown, kleene)?;
             (Value::Bool(!truthy(&v)), u)
         }
         // like GitHub's, `&&` and `||` yield an operand, and the right side is not evaluated when a known left side
@@ -340,30 +341,32 @@ fn ev(n: &Node, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) ->
         // (`unknown && false` is false), and then what the unknown side rested on is dropped
         Node::Bin(op @ (Op::And | Op::Or), a, b) => {
             let (and, mark) = (*op == Op::And, unknown.len());
-            let (l, lu) = ev(a, ctx, warn, unknown)?;
+            let (l, lu) = ev(a, ctx, warn, unknown, kleene)?;
             if !lu && truthy(&l) != and {
                 return Ok((l, false));
             }
-            let (r, ru) = ev(b, ctx, warn, unknown)?;
-            let decided = lu && !ru && truthy(&r) != and;
+            let (r, ru) = ev(b, ctx, warn, unknown, kleene)?;
+            let decided = kleene && lu && !ru && truthy(&r) != and;
             if decided {
                 unknown.truncate(mark);
             }
             (if truthy(&l) == and { r } else { l }, (lu || ru) && !decided)
         }
         Node::Bin(op, a, b) => {
-            let ((x, xu), (y, yu)) = (ev(a, ctx, warn, unknown)?, ev(b, ctx, warn, unknown)?);
+            let ((x, xu), (y, yu)) = (ev(a, ctx, warn, unknown, kleene)?, ev(b, ctx, warn, unknown, kleene)?);
             (Value::Bool(loose_eq(&x, &y) == (*op == Op::Eq)), xu || yu)
         }
-        Node::Call(f, args) => call(f, args, ctx, warn, unknown)?,
+        Node::Call(f, args) => call(f, args, ctx, warn, unknown, kleene)?,
     })
 }
 
+#[cfg(test)] // planning reads conditions with `eval_known`, values with `eval_value`
 pub fn eval(src: &str, ctx: &Ctx) -> Result<Value, String> {
     eval_warn(src, ctx, &mut vec![])
 }
 
 /// `eval`, noting each missing secret or var once in `warn`, as `interpolate_warn` does.
+#[cfg(test)]
 pub fn eval_warn(src: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
     eval_known(src, ctx, warn, &mut vec![])
 }
@@ -373,7 +376,13 @@ pub fn eval_warn(src: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, 
 /// is unknown exactly when `unknown` gains a note: what an `&&` or `||` decided without it is dropped, and the right
 /// side of one it didn't reach reads nothing.
 pub fn eval_known(src: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<Value, String> {
-    ev(&parse(src)?, ctx, warn, unknown).map(|(v, _)| v)
+    ev(&parse(src)?, ctx, warn, unknown, true).map(|(v, _)| v)
+}
+
+/// `eval_known` for a value rather than a condition (a matrix, `runs-on`, text): `unknown` gains a note for every
+/// unknown value it read, as no `&&` or `||` decides a value without it.
+pub fn eval_value(src: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<Value, String> {
+    ev(&parse(src)?, ctx, warn, unknown, false).map(|(v, _)| v)
 }
 
 /// The context of every path in `src`, lowercased (`github`, `secrets`, ...), read or not: GitHub checks each against
@@ -436,13 +445,13 @@ pub fn interpolate_warn(s: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<St
     interpolate_known(s, ctx, warn, &mut vec![])
 }
 
-/// `interpolate_warn`, noting as well in `unknown` what the text rests on that GitHub may have otherwise, as
-/// `eval_known` does.
+/// `interpolate_warn`, noting as well in `unknown` every value the text read that GitHub may have otherwise, as
+/// `eval_value` does.
 pub fn interpolate_known(s: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<String, String> {
     let (mut out, mut rest) = (String::new(), s);
     while let Some((pre, e, post)) = split_expr(rest)? {
         out += pre;
-        out += &text(&eval_known(e, ctx, warn, unknown)?);
+        out += &text(&eval_value(e, ctx, warn, unknown)?);
         rest = post;
     }
     Ok(out + rest)
