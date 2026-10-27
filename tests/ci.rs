@@ -699,6 +699,23 @@ fn native_steps_get_no_user_git_or_gh_config() {
     done(&dir, &home);
 }
 
+/// A native step's global git config is the leg's own, empty to start and writable, as a runner's is: a step can set
+/// `user.name` there for the steps after it, and the user's `~/.gitconfig` is left as it was.
+#[test]
+fn a_native_step_can_set_its_global_git_config() {
+    if !native_only() {
+        return;
+    }
+    let steps = "      - run: git config --global user.name bot && git config --global user.email bot@example.com\n      - run: test \"$(git config --global user.name)\" = bot && test \"$(git config user.email)\" = bot@example.com\n";
+    let (dir, home) = wf_repo("gitset", &format!("on: pull_request\njobs:\n  mac:\n    runs-on: macos-latest\n    steps:\n{steps}"));
+    std::fs::write(home.join(".gitconfig"), "[core]\n\thooksPath = /nonexistent/hooks\n").unwrap();
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    let s = &v["legs"][0]["steps"];
+    assert_eq!((code, &s[0]["status"], &s[1]["status"]), (0, &json!("passed"), &json!("passed")), "{v}");
+    assert_eq!(std::fs::read_to_string(home.join(".gitconfig")).unwrap(), "[core]\n\thooksPath = /nonexistent/hooks\n");
+    done(&dir, &home);
+}
+
 /// Names in `tmp` that start `lkc-ci-<pid>-`: what run `pid` left there.
 fn left_by(tmp: &Path, pid: u32) -> Vec<String> {
     let prefix = format!("lkc-ci-{pid}-");

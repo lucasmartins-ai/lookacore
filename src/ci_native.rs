@@ -158,9 +158,11 @@ impl Host for TempDir {
         let prog = argv.next().ok_or("empty shell")?;
         let mut cmd = Command::new(&prog);
         // as on a runner, no user git config or gh login: `~/.gitconfig`'s credential helper would push as the user, and
-        // its global hooks fire on a step's commit or push (LookATester's runs `lkc ci` again). The workflow may set them.
-        let gh_config = self.dir.join("gh-config");
-        let runner = [("GIT_CONFIG_GLOBAL", "/dev/null".as_ref()), ("GIT_CONFIG_NOSYSTEM", "1".as_ref()), ("GIT_TERMINAL_PROMPT", "0".as_ref()), ("GH_CONFIG_DIR", gh_config.as_os_str())];
+        // its global hooks fire on a step's commit or push (LookATester's runs `lkc ci` again). The global config is the
+        // leg's own file, which git creates when a step writes it (`git config --global user.name bot`). The workflow
+        // may set any of these.
+        let (git_config, gh_config) = (self.dir.join("gitconfig"), self.dir.join("gh-config"));
+        let runner = [("GIT_CONFIG_GLOBAL", git_config.as_os_str()), ("GIT_CONFIG_NOSYSTEM", "1".as_ref()), ("GIT_TERMINAL_PROMPT", "0".as_ref()), ("GH_CONFIG_DIR", gh_config.as_os_str())];
         kept(&mut cmd).args(argv).current_dir(wd).envs(runner).envs(env).stdin(Stdio::null());
         cmd.stdout(log.try_clone().map_err(|e| format!("{out}: {e}"))?).stderr(log).process_group(self.leader.id() as i32);
         let mut child = cmd.spawn().map_err(|e| format!("{prog} in {wd}: {e}"))?;
