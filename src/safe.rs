@@ -1,5 +1,5 @@
 //! Writes under `.looka/` stay inside the repository: a `.looka` symlink committed in a cloned repo (or one inside it,
-//! such as `.looka/evidence`) would otherwise send lkc's state, evidence and logs wherever it points.
+//! such as `.looka/evidence` or `.looka/gate.json`) would otherwise send lkc's state, evidence and logs wherever it points.
 
 use std::path::{Path, PathBuf};
 
@@ -19,5 +19,18 @@ pub fn looka_dir(root: &Path, rel: &str) -> Result<PathBuf, String> {
             Some(c) => p.push(c),
             None => return Ok(p),
         }
+    }
+}
+
+/// `fs::write` for a file under `.looka/` (whose dirs `looka_dir` checked) that refuses a symlink at the file itself,
+/// such as a committed `.looka/gate.json -> ~/.zshrc`.
+pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let open = std::fs::OpenOptions::new().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(path);
+    match open {
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(format!("{} is a symlink; remove it so lkc writes stay in the repo", path.display())),
+        Err(e) => Err(format!("could not write {}: {e}", path.display())),
+        Ok(mut f) => f.write_all(bytes).map_err(|e| format!("could not write {}: {e}", path.display())),
     }
 }

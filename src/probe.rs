@@ -262,7 +262,9 @@ fn ios(root: &Path, c: &Component, timeout: Duration) -> Probe {
     thread::sleep(Duration::from_secs(6));
     let running = simctl(&["spawn", &udid, "launchctl", "list"]).is_some_and(|l| l.contains(&format!("UIKitApplication:{bundle}")));
     let shot = evidence.join(format!("shot-ios-{ts}.png"));
-    if simctl(&["io", &udid, "screenshot", &shot.display().to_string()]).is_some() {
+    // simctl writes it, not lkc: a committed link at this path is skipped rather than written through
+    let linked = fs::symlink_metadata(&shot).is_ok_and(|m| m.is_symlink());
+    if !linked && simctl(&["io", &udid, "screenshot", &shot.display().to_string()]).is_some() {
         p.screenshot = Some(crate::detect::rel(root, &shot));
         if running {
             if let Some(u) = fs::read(&shot).ok().and_then(|b| png_uniformity(&b)).filter(|u| *u >= 0.999) {
@@ -275,7 +277,8 @@ fn ios(root: &Path, c: &Component, timeout: Duration) -> Probe {
     unsafe { libc::killpg(console.id() as i32, libc::SIGKILL) };
     let _ = console.wait();
     let log = diag::strip_ansi(&log_buf.lock().unwrap());
-    let _ = fs::write(evidence.join(format!("ios-{ts}.log")), &log);
+    // best effort, as before: a refused write keeps the log out of the evidence, never outside the repo
+    let _ = crate::safe::write(&evidence.join(format!("ios-{ts}.log")), log.as_bytes());
     p.log_tail = run::tail(&log, 3000);
     let from_log: Vec<Diagnostic> = diag::parse(&log).into_iter().filter(|d| d.severity == "error").collect();
     if !running {
@@ -619,6 +622,10 @@ fn browser_pass(root: &Path, base: &str, pages: &[Page]) -> Option<(Vec<Diagnost
     let Ok(dir) = crate::safe::looka_dir(root, "evidence") else { return Some((diags, visited, None)) };
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let shot = dir.join(format!("shot-{ts}.png"));
+    // the browser writes it, not lkc: a committed link at this path is skipped rather than written through
+    if fs::symlink_metadata(&shot).is_ok_and(|m| m.is_symlink()) {
+        return Some((diags, visited, None));
+    }
     // a failed screenshot must not throw away the JS errors already collected
     let Some(png) = screenshot(&bin, &format!("{base}{target}"), &shot) else { return Some((diags, visited, None)) };
     if !canvas.is_empty() {
@@ -933,15 +940,15 @@ fn resolve(page: &str, link: &str) -> Option<String> {
     Some(format!("/{}{}", segs.join("/"), if trailing { "/" } else { "" }))
 }
 
-fn save(root: &Path, p: &Probe) -> std::io::Result<String> {
-    crate::safe::looka_dir(root, "evidence").map_err(std::io::Error::other)?;
+fn save(root: &Path, p: &Probe) -> Result<String, String> {
+    crate::safe::looka_dir(root, "evidence")?;
     let gi = root.join(".looka/.gitignore");
     if !gi.exists() {
-        fs::write(gi, "*\n")?;
+        crate::safe::write(&gi, b"*\n")?;
     }
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let name = format!(".looka/evidence/probe-{ts}.json");
-    fs::write(root.join(&name), serde_json::to_string_pretty(p)?)?;
+    crate::safe::write(&root.join(&name), serde_json::to_string_pretty(p).map_err(|e| e.to_string())?.as_bytes())?;
     Ok(name)
 }
 

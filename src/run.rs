@@ -530,7 +530,8 @@ fn run_baselines(root: &Path, map: &ProjectMap, bk: &BaseKey, jobs: &[(String, S
             continue; // not a baseline worth remembering; the failure stays unattributed
         }
         let b = Baseline { ok: before.ok, exit_code: before.exit_code, diagnostics: before.diagnostics };
-        let _ = fs::write(bk.path(&comp.dir, &cmd.run), serde_json::to_string(&b).unwrap_or_default());
+        // best effort, as before: a refused cache write only means the baseline runs again next time
+        let _ = crate::safe::write(&bk.path(&comp.dir, &cmd.run), serde_json::to_string(&b).unwrap_or_default().as_bytes());
     }
     let _ = fs::remove_dir_all(&base);
     Ok(())
@@ -540,7 +541,7 @@ fn run_baselines(root: &Path, map: &ProjectMap, bk: &BaseKey, jobs: &[(String, S
 /// depend on the diff) while the agent works: the Stop-hook check then finds it cached instead of cloning HEAD.
 pub fn warm(root: &Path, map: &ProjectMap, timeout: Duration) -> Result<(), String> {
     let marker = crate::safe::looka_dir(root, "")?.join("warming");
-    let _ = fs::write(&marker, std::process::id().to_string());
+    crate::safe::write(&marker, std::process::id().to_string().as_bytes())?;
     let r = warm_inner(root, map, timeout);
     let _ = fs::remove_file(&marker);
     r
@@ -579,16 +580,16 @@ struct Baseline {
     diagnostics: Vec<Diagnostic>,
 }
 
-fn save(root: &Path, r: &Report) -> std::io::Result<String> {
-    let dir = crate::safe::looka_dir(root, "evidence").map_err(std::io::Error::other)?;
+fn save(root: &Path, r: &Report) -> Result<String, String> {
+    let dir = crate::safe::looka_dir(root, "evidence")?;
     let gi = root.join(".looka/.gitignore");
     if !gi.exists() {
-        fs::write(gi, "*\n")?;
+        crate::safe::write(&gi, b"*\n")?;
     }
-    let body = serde_json::to_string_pretty(r)?;
+    let body = serde_json::to_string_pretty(r).map_err(|e| e.to_string())?;
     let name = format!(".looka/evidence/{}.json", r.finished_at);
-    fs::write(root.join(&name), &body)?;
-    fs::write(dir.join("latest.json"), &body)?;
+    crate::safe::write(&root.join(&name), body.as_bytes())?;
+    crate::safe::write(&dir.join("latest.json"), body.as_bytes())?;
     Ok(name)
 }
 

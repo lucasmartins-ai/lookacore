@@ -394,6 +394,32 @@ fn gate_refuses_a_symlinked_looka_dir() {
 }
 
 #[test]
+fn gate_refuses_a_symlinked_file_in_looka() {
+    // a real .looka/ committed with gate.json linking out: saving the gate's state would overwrite that file
+    let dir = scratch("rs-app");
+    let outside = std::env::temp_dir().join(format!("looka-test-{}-symlinked-file", std::process::id()));
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&outside).unwrap();
+    let target = outside.join("precious");
+    std::fs::write(&target, "precious\n").unwrap();
+    std::fs::create_dir_all(dir.join(".looka")).unwrap();
+    std::os::unix::fs::symlink(&target, dir.join(".looka/gate.json")).unwrap();
+    let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    let lib = dir.join("src/lib.rs");
+    std::fs::write(&lib, std::fs::read_to_string(&lib).unwrap() + "\n// harmless\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_lkc")).args(["gate", "--hook", "git"]).current_dir(&dir).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious\n", "written through the symlink");
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(err.contains("gate.json is a symlink"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
 fn verify_changed_ignores_prose_when_narrowing() {
     let dir = scratch("py-app");
     let root = dir.to_str().unwrap();

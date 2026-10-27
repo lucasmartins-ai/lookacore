@@ -36,16 +36,15 @@ fn load(root: &Path) -> Value {
     std::fs::read_to_string(state_path(root)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}))
 }
 
-/// Err when `.looka` is a symlink or can't be created: the gate has nowhere safe to record its state, so it refuses.
+/// Err when `.looka` or a file in it is a symlink, or a write fails: the gate has nowhere safe to record its state, so it refuses.
 fn save(root: &Path, v: &Value) -> Result<(), String> {
     crate::safe::looka_dir(root, "")?;
     // self-ignoring, as verify's evidence dir is: the plugin runs the gate in repos `lkc init` never touched
     let gi = root.join(".looka/.gitignore");
     if !gi.exists() {
-        let _ = std::fs::write(gi, "*\n");
+        crate::safe::write(&gi, b"*\n")?;
     }
-    let _ = std::fs::write(state_path(root), v.to_string());
-    Ok(())
+    crate::safe::write(&state_path(root), v.to_string().as_bytes())
 }
 
 /// Repos the user chose to let the gate run in (`lkc trust`, `lkc init`): one git toplevel per line.
