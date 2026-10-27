@@ -446,12 +446,25 @@ pub fn interpolate_warn(s: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<St
 }
 
 /// `interpolate_warn`, noting as well in `unknown` every value the text read that GitHub may have otherwise, as
-/// `eval_value` does.
+/// `eval_value` does. Each such `github` field, substituted as lkc has it (null, so `''`), is said in `warn` too:
+/// `github.event.number is unknown here; substituted ''` (a missing secret already says `secret X was empty`).
 pub fn interpolate_known(s: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<String, String> {
     let (mut out, mut rest) = (String::new(), s);
     while let Some((pre, e, post)) = split_expr(rest)? {
         out += pre;
-        out += &text(&eval_value(e, ctx, warn, unknown)?);
+        let mut read = vec![];
+        out += &text(&eval_value(e, ctx, warn, &mut read)?);
+        for r in read {
+            if let Some(p) = r.strip_suffix(" is null here") {
+                let w = format!("{p} is unknown here; substituted ''");
+                if !warn.contains(&w) {
+                    warn.push(w);
+                }
+            }
+            if !unknown.contains(&r) {
+                unknown.push(r);
+            }
+        }
         rest = post;
     }
     Ok(out + rest)

@@ -949,6 +949,27 @@ mod tests {
         assert_eq!(at(&plan_of(runs_on)), not_run("runs-on", "github.event.pull_request.title"));
     }
 
+    /// An unknown value in `run:`, `env:`, `working-directory:` or `with:` text is still substituted (`''`, as before),
+    /// and the step says so. An `if:` that reads one adds nothing: it is unknown itself, or decided without it.
+    #[test]
+    fn an_unknown_value_substituted_in_text_warns_on_the_step() {
+        let src = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      PR: ${{ github.event.number }}\n    steps:\n      - run: echo ${{ github.event.pull_request.title }} ${{ github.sha }}\n      - env:\n          ACTION: ${{ github.event.action || 'none' }}\n        working-directory: ${{ github.head_ref }}\n        run: echo\n      - uses: actions/setup-node@v4\n        with:\n          node-version: ${{ github.event.pull_request.base.sha }}\n      - if: github.event.number == 1 || true\n        run: echo ${{ secrets.NOPE }}\n";
+        let l = legs(".github/workflows/ci.yml", src, &[], &pr_ctx("abc123", "acme/app", "", "main", "", Map::new()));
+        let sub = |p: &str| format!("{p} is unknown here; substituted ''");
+        let w: Vec<_> = l[0].steps.iter().map(|s| s.warnings.clone()).collect();
+        assert_eq!(
+            w,
+            [
+                vec![sub("github.event.number"), sub("github.event.pull_request.title")],
+                vec![sub("github.event.number"), sub("github.event.action"), sub("github.head_ref")],
+                vec![sub("github.event.pull_request.base.sha")],
+                vec![sub("github.event.number"), "secret NOPE was empty".to_string()],
+            ]
+        );
+        let StepKind::Run { script, env, .. } = &l[0].steps[0].kind else { panic!("{:?}", l[0].steps[0]) };
+        assert_eq!((script.as_str(), &env["PR"]), ("echo  abc123", &json!("")), "still substituted");
+    }
+
     #[test]
     fn image_comes_from_the_setup_action() {
         let l = plan_of(IMAGE);
