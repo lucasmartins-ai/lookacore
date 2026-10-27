@@ -1,4 +1,4 @@
-//! Runs one planned Linux leg of a workflow in a clean container: the commit streamed in with `git archive`, the
+//! Runs one planned Linux leg of a workflow in a clean container: the commit checked out and streamed in, the
 //! services in the container's network namespace, each `run:` step through `docker exec`. Logs, every secret masked,
 //! go to `.looka/ci/<sha12>/<leg key>/<n>.log`. Every container a leg starts is removed when it ends.
 
@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -238,20 +238,51 @@ fn image(leg: &Leg, top: &Path, sha: &str) -> Result<String, String> {
     Ok(tag)
 }
 
-/// `git archive <sha> | <tar>`, `tar` extracting its stdin into the workspace: the commit, never the working tree.
-pub fn archive(top: &Path, sha: &str, tar: &mut Command) -> Result<(), String> {
-    let mut git = Command::new("git").arg("-C").arg(top).args(["archive", sha]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("git: {e}"))?;
-    let prog = tar.get_program().to_string_lossy().into_owned();
-    let tar = tar.stdin(git.stdout.take().ok_or("git archive: no stdout")?).output();
-    let git = git.wait_with_output().map_err(|e| format!("git: {e}"))?;
-    if !git.status.success() {
-        return Err(format!("git archive: {}", why(&git.stderr)));
+/// The commit's files in `dir`, as `actions/checkout` leaves them (never the working tree): read into a throwaway
+/// index, then checked out of it. `git archive` would apply `export-ignore` and `export-subst`; a checkout doesn't.
+pub fn checkout(top: &Path, sha: &str, dir: &Path) -> Result<(), String> {
+    let mut index = dir.as_os_str().to_owned();
+    index.push(".index");
+    let mut prefix = std::ffi::OsString::from("--prefix=");
+    prefix.push(dir);
+    prefix.push("/");
+    let git = |args: &[&std::ffi::OsStr]| {
+        let o = Command::new("git").arg("-C").arg(top).args(args).env("GIT_INDEX_FILE", &index).output().map_err(|e| format!("git: {e}"))?;
+        if o.status.success() { Ok(()) } else { Err(format!("git {}: {}", args[0].to_string_lossy(), why(&o.stderr))) }
+    };
+    let done = git(&["read-tree".as_ref(), sha.as_ref()]).and_then(|_| git(&["checkout-index".as_ref(), "-a".as_ref(), &prefix]));
+    let _ = std::fs::remove_file(&index);
+    done
+}
+
+/// `tar -c | docker exec -i <c> tar -x` from `dir` into `/work`: the files root's and without macOS metadata (`._*`
+/// files, xattrs), as on a runner.
+fn stream(dir: &Path, c: &str) -> Result<(), String> {
+    let mut tar = Command::new("tar");
+    tar.arg("-C").arg(dir).env("COPYFILE_DISABLE", "1");
+    if cfg!(target_os = "macos") {
+        tar.args(["--no-xattrs", "--no-mac-metadata"]); // bsdtar's; GNU tar stores neither by default
     }
-    let tar = tar.map_err(|e| format!("{prog}: {e}"))?;
+    let mut tar = tar.args(["-cf", "-", "."]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("tar: {e}"))?;
+    let x = Command::new("docker").args(["exec", "-i", c, "tar", "-x", "--no-same-owner", "-C", "/work"]).stdin(tar.stdout.take().ok_or("tar: no stdout")?).output();
+    let tar = tar.wait_with_output().map_err(|e| format!("tar: {e}"))?;
     if !tar.status.success() {
-        return Err(format!("workspace: {}", why(&tar.stderr)));
+        return Err(format!("tar: {}", why(&tar.stderr)));
+    }
+    let x = x.map_err(|e| format!("docker: {e}"))?;
+    if !x.status.success() {
+        return Err(format!("workspace: {}", why(&x.stderr)));
     }
     Ok(())
+}
+
+/// The commit checked out on this host in `dir`, then streamed into the container; `dir` is removed whatever happens.
+fn workspace(top: &Path, sha: &str, c: &str, dir: &Path) -> Result<(), String> {
+    // create, not create_all: a dir that is already there is not ours to remove
+    std::fs::DirBuilder::new().mode(0o700).create(dir).map_err(|e| format!("workspace: {}: {e}", dir.display()))?;
+    let done = checkout(top, sha, dir).and_then(|_| stream(dir, c));
+    let _ = std::fs::remove_dir_all(dir);
+    done
 }
 
 /// Polls a service's health check every second, for up to 60 s.
@@ -300,7 +331,7 @@ fn setup(top: &Path, sha: &str, leg: &Leg, out: &mut LegResult, c: &str, labels:
     }
     output(run.args([img.as_str(), "sleep", "infinity"]))?;
     docker(&["exec", c, "mkdir", "-p", "/tmp/gh"])?;
-    archive(top, sha, Command::new("docker").args(["exec", "-i", c, "tar", "-x", "-C", "/work"]))?;
+    workspace(top, sha, c, &std::env::temp_dir().join(format!("{c}.work")))?;
     services(leg, c, labels, tmp)
 }
 

@@ -462,3 +462,22 @@ fn github_workspace_on_a_native_leg_is_its_temp_dir() {
     assert!(log.contains("/lkc-ci-") && log.trim_end().ends_with("/work"), "the leg's temp workspace: {log}");
     done(&dir, &home);
 }
+
+/// The workspace is what `actions/checkout` leaves, not `git archive`'s output: `export-ignore` keeps nothing out.
+#[test]
+fn export_ignore_does_not_thin_the_workspace() {
+    if !docker_up() {
+        return;
+    }
+    let job = |name: &str, os: &str| format!("  {name}:\n    runs-on: {os}\n    steps:\n      - run: test -f tests/t.txt && test \"$(cat subst.txt)\" = '$Format:%H$'\n");
+    let wf = ["on: pull_request\njobs:\n".to_string(), job("linux", "ubuntu-latest"), job("mac", "macos-latest")].concat();
+    let (dir, home) = wf_repo("exportignore", &wf);
+    commit_files(&dir, &[(".gitattributes", "tests export-ignore\nsubst.txt export-subst\n"), ("tests/t.txt", "t\n"), ("subst.txt", "$Format:%H$")]);
+    let (code, v) = ci_json(&dir, &home, &[]);
+    let status = |i: usize| (&v["legs"][i]["where"], &v["legs"][i]["steps"][0]["status"]);
+    assert_eq!(status(0), (&json!("docker"), &json!("passed")), "{v}");
+    if cfg!(target_os = "macos") {
+        assert_eq!((code, status(1)), (0, (&json!("native"), &json!("passed"))), "{v}");
+    }
+    done(&dir, &home);
+}

@@ -141,7 +141,7 @@ fn in_workspace(leg: &Leg, ws: &str) -> Leg {
     leg
 }
 
-/// Runs a planned `Native` leg on this host, in a temp dir that gets the commit with `git archive | tar -x`; any other
+/// Runs a planned `Native` leg on this host, in a temp dir the commit is checked out into (`ci_run::checkout`); any other
 /// leg comes back as planned. Same `idx` and `secrets` as `run_docker`, which it mirrors.
 pub fn run_native(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, secrets: &Map<String, Value>) -> LegResult {
     let deadline = Instant::now() + Duration::from_secs(leg.timeout_min.min(360) * 60);
@@ -158,7 +158,7 @@ pub fn run_native(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, s
     let ready = ci_run::commit(root, rev).and_then(|(top, sha)| {
         let logs = safe::looka_dir(root, &format!("ci/{}/{key}", &sha[..12]))?;
         let host = TempDir::new(std::env::temp_dir().join(format!("lkc-ci-{run_id}-{key}")), deadline)?;
-        ci_run::archive(&top, &sha, Command::new("tar").arg("-x").arg("-C").arg(&host.ws))?;
+        ci_run::checkout(&top, &sha, Path::new(&host.ws))?;
         Ok((sha, logs, host))
     });
     let (sha, logs, host) = match ready {
