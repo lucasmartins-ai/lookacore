@@ -325,8 +325,9 @@ fn failed(l: &LegResult) -> bool {
     l.steps.iter().any(|s| s.status == "failed" && !s.continue_on_error)
 }
 
-/// Why a leg can't start: a job it `needs` failed, or has no leg that passed here (not run, github-only, or not
-/// planned because its `if:` was false). `deps` are the legs of those jobs, all done.
+/// Why a leg can't start: a job it `needs` failed, or has no leg that passed here (not run, github-only, or not planned:
+/// a job GitHub skips takes the jobs that need it along, in the planner, so this is a `needs:` the workflow lacks).
+/// `deps` are the legs of those jobs, all done.
 fn blocked(leg: &Leg, deps: &[usize], legs: &[Leg], done: &[Option<LegResult>]) -> Option<String> {
     leg.needs.iter().find_map(|job| {
         let theirs: Vec<&LegResult> = deps.iter().filter(|&&j| legs[j].job == *job).filter_map(|&j| done[j].as_ref()).collect();

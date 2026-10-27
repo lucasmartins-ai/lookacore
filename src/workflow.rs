@@ -644,7 +644,19 @@ pub fn legs(workflow: &str, src: &str, dockerfiles: &[String], ctx: &Ctx) -> Vec
     names.extend(rest);
     let planner = Planner { workflow, ls, dockerfiles, ctx, wf };
     let names = in_needs_order(names, &planner.wf["jobs"]);
-    names.iter().flat_map(|n| planner.job(n, found.iter().find(|(f, _)| f == n).map(|f| f.1))).collect()
+    let (mut out, mut off) = (vec![], vec![]); // `off`: the jobs GitHub skips
+    for n in &names {
+        let job = &planner.wf["jobs"][n.as_str()];
+        // a job that needs a skipped one is skipped (GitHub's implicit `success()`), unless its own `if:` says otherwise
+        // with a status function (`always()`), which lkc can't evaluate: that one is planned, as not-run
+        let skipped = needs_of(job).iter().any(|d| off.contains(&d)) && job["if"].as_str().is_none_or(|c| cond(c, ctx, &mut vec![]).is_ok());
+        let legs = if skipped { vec![] } else { planner.job(n, found.iter().find(|(f, _)| f == n).map(|f| f.1)) };
+        if legs.is_empty() {
+            off.push(n);
+        }
+        out.extend(legs);
+    }
+    out
 }
 
 // ---- reading a rev ----
@@ -839,6 +851,17 @@ mod tests {
         assert_eq!(l.len(), 1);
         assert_eq!((l[0].at, l[0].reason.as_deref()), (Where::NotRun, Some("unsupported-yaml")));
         assert_eq!(l[0].id, "ci");
+    }
+
+    /// GitHub skips a job whose `if:` is false, and every job that needs it, all the way down; a dependent whose own
+    /// `if:` could override that (`always()`) is reported, as lkc can't evaluate it.
+    #[test]
+    fn dependents_of_a_job_github_skips_are_skipped_too() {
+        let job = |name: &str, extra: &str| format!("  {name}:\n{extra}    runs-on: ubuntu-latest\n    steps:\n      - run: echo {name}\n");
+        let src = ["on: pull_request\njobs:\n".to_string(), job("pushonly", "    if: github.event_name == 'push'\n"), job("c", "    needs: [pushonly]\n"), job("d", "    needs: c\n"), job("e", "    needs: pushonly\n    if: always()\n"), job("f", "    needs: [other, pushonly]\n    if: github.event_name == 'pull_request'\n"), job("other", ""), job("g", "    needs: other\n")].concat();
+        let l = plan_of(&src);
+        let got: Vec<_> = l.iter().map(|l| (l.job.as_str(), l.at, l.reason.as_deref())).collect();
+        assert_eq!(got, [("e", Where::NotRun, Some("unsupported-if: always")), ("other", Where::Docker, None), ("g", Where::Docker, None)]);
     }
 
     #[test]

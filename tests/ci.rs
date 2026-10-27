@@ -461,10 +461,10 @@ fn needs_order_is_respected() {
     let (code, v) = ci_json(&dir, &home, &[]);
     let legs = v["legs"].as_array().unwrap();
     let jobs: Vec<&Value> = legs.iter().map(|l| &l["job"]).collect();
-    assert_eq!((code, jobs), (1, vec![&json!("a"), &json!("b"), &json!("c")]), "{v}");
+    // c needs a job GitHub skips (its `if:` is false), so GitHub skips c too
+    assert_eq!((code, jobs), (1, vec![&json!("a"), &json!("b")]), "{v}");
     assert_eq!((&legs[0]["steps"][0]["status"], &legs[0]["steps"][0]["exitCode"]), (&json!("failed"), &json!(1)));
     assert_eq!((&legs[1]["where"], &legs[1]["reason"], &legs[1]["steps"][0]["status"]), (&json!("not-run"), &json!("needs: a failed"), &json!("not-run")));
-    assert_eq!((&legs[2]["where"], &legs[2]["reason"]), (&json!("not-run"), &json!("needs: pushonly did not run locally")));
     done(&dir, &home);
 }
 
