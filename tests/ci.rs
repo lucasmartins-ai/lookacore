@@ -62,7 +62,7 @@ fn repo(name: &str) -> PathBuf {
 }
 
 fn leg_of(dir: &Path) -> Leg {
-    let mut legs = workflow::plan(dir, "HEAD", &Map::new(), &Map::new()).unwrap();
+    let mut legs = workflow::plan(dir, "HEAD", &Map::new(), &Map::new(), &mut vec![]).unwrap();
     assert_eq!(legs.len(), 1);
     legs.remove(0)
 }
@@ -512,6 +512,20 @@ fn a_secret_routed_through_env_into_an_if_is_never_a_silent_pass() {
     secrets_file(&home, "envsecret", "TOKEN=t\n", 0o600);
     let (code, v) = ci_json(&dir, &home, &[]);
     assert_eq!((code, deploy(&v).0), (1, json!("failed")), "{v}");
+    done(&dir, &home);
+}
+
+/// A job dropped because its `if:` read an empty var has no leg to carry that var's warning: in human mode, stderr
+/// says so, one note per such job. JSON is unchanged. Nothing runs here: the other leg is GitHub's.
+#[test]
+fn a_job_an_empty_var_turns_off_is_noted_on_stderr() {
+    let wf = "on: pull_request\njobs:\n  off:\n    if: vars.DEPLOY == 'on' && vars.REGION != ''\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 1\n  on:\n    if: vars.SKIP != 'true'\n    runs-on: windows-latest\n    steps:\n      - run: exit 0\n";
+    let (dir, home) = wf_repo("dropvars", wf);
+    let o = lkc_ci_output(&dir, &home, &[], &[]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(err, "lkc ci: .github/workflows/ci.yml: job off is skipped, its if: false; var DEPLOY was empty\n", "one note, for the dropped job only");
+    let o = lkc_ci_output(&dir, &home, &["--json"], &[]);
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "", "json mode prints no note");
     done(&dir, &home);
 }
 

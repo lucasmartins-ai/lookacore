@@ -291,6 +291,9 @@ fn main() {
             }
             let (c, r) = ci_native::run_all(&root, get("rev").as_deref().unwrap_or("HEAD"));
             code = c;
+            if !json {
+                r.notes.iter().for_each(|n| eprintln!("lkc ci: {n}"));
+            }
             fmt(json, &r, || ci_native::render(&root, &r))
         }
         Some("contracts") => {

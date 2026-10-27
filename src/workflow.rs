@@ -582,8 +582,9 @@ struct Planner<'a> {
 
 impl Planner<'_> {
     /// The legs of one job: none when its `if:` is false, one `NotRun` leg when its `if:` or matrix can't be evaluated or
-    /// GitHub rejects an `if:` of it.
-    fn job(&self, name: &str, idx: Option<usize>) -> Vec<Leg> {
+    /// GitHub rejects an `if:` of it. A job dropped by an `if:` that read empty vars says so in `notes`: no leg carries
+    /// those warnings.
+    fn job(&self, name: &str, idx: Option<usize>, notes: &mut Vec<String>) -> Vec<Leg> {
         let job = &self.wf["jobs"][name];
         let mut base = Leg::new(self.workflow, name, idx.map_or(0, |i| self.ls[i].no));
         // the line scan and the parse disagree (a job the parse lacks, steps it counts otherwise): one of them misread
@@ -602,7 +603,12 @@ impl Planner<'_> {
         let mut warn = vec![]; // what the job's `if:` read empty, carried by its run steps
         let unknown = match job["if"].as_str().map(|c| cond(c, self.ctx, &mut warn, &self.actions)) {
             None | Some(Ok(true)) => None,
-            Some(Ok(false)) => return vec![],
+            Some(Ok(false)) => {
+                if !warn.is_empty() {
+                    notes.push(format!("{}: job {name} is skipped, its if: false; {}", self.workflow, warn.join(", ")));
+                }
+                return vec![];
+            }
             Some(Err(r)) if r.starts_with("unsupported-if") => return vec![base.not_run(r)],
             // GitHub may run it: planned as it would run, steps and warnings kept, but not run here
             Some(Err(r)) => Some(r),
@@ -701,7 +707,13 @@ impl Planner<'_> {
 
 /// The legs of one workflow as a pull request runs it, jobs in `needs:` order. `workflow` is the file's path;
 /// `dockerfiles` names the jobs that have a `.looka/ci/<job>.Dockerfile` at the rev.
+#[allow(dead_code)] // `plan` takes the notes too; tests plan one workflow
 pub fn legs(workflow: &str, src: &str, dockerfiles: &[String], ctx: &Ctx) -> Vec<Leg> {
+    legs_noted(workflow, src, dockerfiles, ctx, &mut vec![])
+}
+
+/// `legs`, with a note in `notes` for each job dropped by an `if:` that read empty vars.
+fn legs_noted(workflow: &str, src: &str, dockerfiles: &[String], ctx: &Ctx, notes: &mut Vec<String>) -> Vec<Leg> {
     let wf = yaml::parse(src);
     let on = &wf["on"];
     let actions = pr_actions(on);
@@ -731,7 +743,7 @@ pub fn legs(workflow: &str, src: &str, dockerfiles: &[String], ctx: &Ctx) -> Vec
         // GitHub rejects is planned too, as not-run: GitHub rejects the whole file.
         let unsupported = |c: &str| cond(c, ctx, &mut vec![], &planner.actions).is_err_and(|r| r.starts_with("unsupported-if"));
         let skipped = needs_of(job).iter().any(|d| off.contains(&d)) && !job["if"].as_str().is_some_and(unsupported) && invalid(job).is_none();
-        let legs = if skipped { vec![] } else { planner.job(n, found.iter().find(|(f, _)| f == n).map(|f| f.1)) };
+        let legs = if skipped { vec![] } else { planner.job(n, found.iter().find(|(f, _)| f == n).map(|f| f.1), notes) };
         if legs.is_empty() {
             off.push(n);
         }
@@ -786,8 +798,8 @@ fn gh_login() -> String {
 }
 
 /// Plans every workflow under `.github/workflows` as it is at `rev`, read with `git ls-tree` and `git show`, never
-/// from the working tree: the uncommitted edits are not what a push sends.
-pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>, vars: &Map<String, Value>) -> Result<Vec<Leg>, String> {
+/// from the working tree: the uncommitted edits are not what a push sends. `notes` gets what no leg can carry (`legs`).
+pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>, vars: &Map<String, Value>, notes: &mut Vec<String>) -> Result<Vec<Leg>, String> {
     if rev.is_empty() || rev.starts_with('-') {
         return Err(format!("{rev}: not a revision"));
     }
@@ -804,7 +816,7 @@ pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>, vars: &Map<Str
     let mut out = vec![];
     for path in ls_tree(root, &sha, ".github/workflows")?.into_iter().filter(|p| p.ends_with(".yml") || p.ends_with(".yaml")) {
         let src = git(root, &["show", &format!("{sha}:{path}")])?;
-        out.extend(legs(&path, &String::from_utf8_lossy(&src), &dockerfiles, &ctx));
+        out.extend(legs_noted(&path, &String::from_utf8_lossy(&src), &dockerfiles, &ctx, notes));
     }
     Ok(out)
 }
@@ -1295,14 +1307,14 @@ mod tests {
     #[test]
     fn plan_reads_workflows_at_rev() {
         let dir = temp_repo("rev");
-        let l = plan(&dir, "HEAD", &Map::new(), &Map::new()).unwrap();
+        let l = plan(&dir, "HEAD", &Map::new(), &Map::new(), &mut vec![]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(l.len(), 1, "the untracked workflow is not at HEAD");
         assert_eq!(l[0].workflow, ".github/workflows/pr.yml");
         let StepKind::Run { script, .. } = &l[0].steps[0].kind else { panic!() };
         assert_eq!(script, "echo old");
         assert_eq!(l[0].dockerfile.as_deref(), Some(".looka/ci/test.Dockerfile"));
-        assert!(plan(&dir, "HEAD", &Map::new(), &Map::new()).is_err(), "not a repository any more");
+        assert!(plan(&dir, "HEAD", &Map::new(), &Map::new(), &mut vec![]).is_err(), "not a repository any more");
     }
 
     /// The base is `origin/HEAD`'s branch, unknown without it. The head is the checked-out branch when `rev` is HEAD,
@@ -1311,7 +1323,7 @@ mod tests {
     fn plan_reads_the_branches_from_local_refs() {
         let dir = temp_repo("refs");
         let refs = |rev: &str| {
-            let l = plan(&dir, rev, &Map::new(), &Map::new()).unwrap();
+            let l = plan(&dir, rev, &Map::new(), &Map::new(), &mut vec![]).unwrap();
             (l[0].github.get("head_ref").cloned(), l[0].github.get("base_ref").cloned())
         };
         sh(&dir, &["checkout", "-q", "-b", "feat"]);
@@ -1329,7 +1341,7 @@ mod tests {
     #[test]
     fn plan_finds_the_repo_from_a_subdirectory_root() {
         let dir = temp_repo("subdir");
-        let l = plan(&dir.join("sub/deep"), "HEAD", &Map::new(), &Map::new()).unwrap();
+        let l = plan(&dir.join("sub/deep"), "HEAD", &Map::new(), &Map::new(), &mut vec![]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].workflow, ".github/workflows/pr.yml");
@@ -1338,7 +1350,7 @@ mod tests {
 
     #[test]
     fn plan_refuses_an_option_as_rev() {
-        let e = plan(std::path::Path::new("."), "--output=/tmp/x", &Map::new(), &Map::new()).unwrap_err();
+        let e = plan(std::path::Path::new("."), "--output=/tmp/x", &Map::new(), &Map::new(), &mut vec![]).unwrap_err();
         assert!(e.contains("--output"), "{e}");
     }
 

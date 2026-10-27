@@ -25,6 +25,9 @@ pub struct Report {
     pub legs: Vec<LegResult>,
     /// why nothing ran: Docker down, the secrets or vars file, no pull_request workflow, a bad rev
     pub error: Option<String>,
+    /// what no leg carries, for stderr in human mode: a job dropped by an `if:` that read empty vars
+    #[serde(skip)]
+    pub notes: Vec<String>,
 }
 
 /// The host env a native step keeps. The rest of lkc's env (tokens among it) stays out, as on a fresh runner.
@@ -390,7 +393,7 @@ fn legs(root: &Path, rev: &str, report: &mut Report) -> Result<Vec<LegResult>, S
     let (_, sha) = ci_run::commit(root, rev)?;
     report.rev = sha.clone();
     let secrets = secrets(root)?;
-    let legs = workflow::plan(root, &sha, &secrets, &vars(root)?)?;
+    let legs = workflow::plan(root, &sha, &secrets, &vars(root)?, &mut report.notes)?;
     if legs.is_empty() {
         return Err("no workflow runs on pull_request".into());
     }
@@ -424,7 +427,7 @@ pub fn run_all(root: &Path, rev: &str) -> (i32, Report) {
     let t = Instant::now();
     on_signals();
     sweep_tmp();
-    let mut r = Report { rev: rev.to_string(), duration_ms: 0, legs: vec![], error: None };
+    let mut r = Report { rev: rev.to_string(), duration_ms: 0, legs: vec![], error: None, notes: vec![] };
     match legs(root, rev, &mut r) {
         Ok(legs) => r.legs = legs,
         Err(e) => r.error = Some(e),
@@ -506,7 +509,7 @@ mod tests {
 
     #[test]
     fn verdict_follows_the_exit_code_rule() {
-        let v = |legs: Vec<LegResult>| verdict(&Report { rev: "x".into(), duration_ms: 0, legs, error: None });
+        let v = |legs: Vec<LegResult>| verdict(&Report { rev: "x".into(), duration_ms: 0, legs, error: None, notes: vec![] });
         let ok = || leg("native", &[("passed", Some(0), false)]);
         assert_eq!(v(vec![ok(), leg("github-only", &[])]), 0, "github-only legs alone don't make it 2");
         assert_eq!(v(vec![leg("docker", &[("failed", Some(3), true), ("passed", Some(0), false)])]), 0, "continue-on-error");
@@ -516,7 +519,7 @@ mod tests {
         assert_eq!(v(vec![ok(), leg("docker", &[("skipped", None, false)])]), 2);
         assert_eq!(v(vec![ok(), leg("not-run", &[])]), 2);
         assert_eq!(v(vec![leg("github-only", &[])]), 2, "nothing ran here");
-        assert_eq!(verdict(&Report { rev: "x".into(), duration_ms: 0, legs: vec![], error: Some("docker is not running".into()) }), 2);
+        assert_eq!(verdict(&Report { rev: "x".into(), duration_ms: 0, legs: vec![], error: Some("docker is not running".into()), notes: vec![] }), 2);
     }
 
     /// A step a failure stopped the leg before is one GitHub doesn't run either: a job-level continue-on-error failure
@@ -524,7 +527,7 @@ mod tests {
     /// and a skipped step after the stop is still unverified (an `if: always()` one runs on GitHub).
     #[test]
     fn the_steps_after_a_failure_github_skips_too() {
-        let v = |legs: Vec<LegResult>| verdict(&Report { rev: "x".into(), duration_ms: 0, legs, error: None });
+        let v = |legs: Vec<LegResult>| verdict(&Report { rev: "x".into(), duration_ms: 0, legs, error: None, notes: vec![] });
         assert_eq!(v(vec![leg("native", &[("passed", Some(0), false), ("failed", Some(3), true), ("not-run", None, true), ("not-run", None, true)])]), 0);
         assert_eq!(v(vec![leg("native", &[("failed", Some(127), true), ("not-run", None, true)])]), 2, "command not found");
         assert_eq!(v(vec![leg("native", &[("failed", None, true), ("not-run", None, true)])]), 2, "no exit code");
@@ -538,6 +541,6 @@ mod tests {
     fn a_timeout_fails_even_under_continue_on_error() {
         let mut l = leg("native", &[("failed", None, true), ("not-run", None, true)]);
         l.steps[0].reason = Some("timeout".into());
-        assert_eq!(verdict(&Report { rev: "x".into(), duration_ms: 0, legs: vec![l], error: None }), 1);
+        assert_eq!(verdict(&Report { rev: "x".into(), duration_ms: 0, legs: vec![l], error: None, notes: vec![] }), 1);
     }
 }
