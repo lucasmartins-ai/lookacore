@@ -400,17 +400,19 @@ fn legs(root: &Path, rev: &str, report: &mut Report) -> Result<Vec<LegResult>, S
     Ok(schedule(root, &sha, &legs, &secrets))
 }
 
-/// 1 when a step failed (other than 127, command not found) and its leg did not continue; else 2 (not verified) when
-/// nothing ran, a leg or step is not-run or skipped, or a step's command was not found; else 0. Legs left to GitHub
-/// count for nothing either way.
+/// 1 when a step failed (other than 127, command not found) and its leg did not continue; else 2
+/// (not verified) when nothing ran, a leg or step is not-run or skipped, or a step's command was not found; else 0. A
+/// step not run after a failure with an exit code (not 127) is one GitHub skips too: it counts for nothing. Legs left
+/// to GitHub count for nothing either way.
 fn verdict(r: &Report) -> i32 {
     let steps = || r.legs.iter().flat_map(|l| &l.steps);
     let hard: Vec<_> = steps().filter(|s| s.status == "failed" && !s.continue_on_error).collect();
+    let unverified = |l: &LegResult| l.steps.iter().enumerate().any(|(i, s)| s.status == "skipped" || (s.status == "not-run" && !ci_steps::after_failure(&l.steps[..i])));
     if r.error.is_some() {
         2
     } else if hard.iter().any(|s| s.exit_code != Some(127)) {
         1
-    } else if !hard.is_empty() || r.legs.iter().any(|l| l.at == "not-run") || steps().any(|s| matches!(s.status.as_str(), "not-run" | "skipped")) || !r.legs.iter().any(local) {
+    } else if !hard.is_empty() || r.legs.iter().any(|l| l.at == "not-run") || r.legs.iter().any(unverified) || !r.legs.iter().any(local) {
         2
     } else {
         0
@@ -516,4 +518,19 @@ mod tests {
         assert_eq!(v(vec![leg("github-only", &[])]), 2, "nothing ran here");
         assert_eq!(verdict(&Report { rev: "x".into(), duration_ms: 0, legs: vec![], error: Some("docker is not running".into()) }), 2);
     }
+
+    /// A step a failure stopped the leg before is one GitHub doesn't run either: a job-level continue-on-error failure
+    /// with steps after it is green there, and here. Not after a timeout or a command not found (no exit code or 127),
+    /// and a skipped step after the stop is still unverified (an `if: always()` one runs on GitHub).
+    #[test]
+    fn the_steps_after_a_failure_github_skips_too() {
+        let v = |legs: Vec<LegResult>| verdict(&Report { rev: "x".into(), duration_ms: 0, legs, error: None });
+        assert_eq!(v(vec![leg("native", &[("passed", Some(0), false), ("failed", Some(3), true), ("not-run", None, true), ("not-run", None, true)])]), 0);
+        assert_eq!(v(vec![leg("native", &[("failed", Some(127), true), ("not-run", None, true)])]), 2, "command not found");
+        assert_eq!(v(vec![leg("native", &[("failed", None, true), ("not-run", None, true)])]), 2, "no exit code");
+        assert_eq!(v(vec![leg("native", &[("failed", Some(3), true), ("skipped", None, true)])]), 2, "skipped, not run past the stop");
+        assert_eq!(v(vec![leg("native", &[("failed", Some(1), true), ("passed", Some(0), false), ("failed", Some(127), true), ("not-run", None, true)])]), 2, "the failure that stopped it is the last one");
+        assert_eq!(v(vec![leg("native", &[("passed", Some(0), false), ("not-run", None, false)])]), 2, "not run with no failure before it");
+    }
+
 }

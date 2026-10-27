@@ -2,7 +2,7 @@
 //! Each `run:` step gets GitHub's env, `$GITHUB_ENV` and `$GITHUB_PATH` carry over to the steps after it, and its
 //! output, every secret masked, goes to `.looka/ci/<sha12>/<leg key>/<n>.log`.
 
-use crate::ci_run::{mask, LegResult};
+use crate::ci_run::{mask, LegResult, StepResult};
 use crate::expr;
 use crate::safe;
 use crate::workflow::{Leg, StepKind};
@@ -107,9 +107,16 @@ impl Carried {
     }
 }
 
+/// Whether the steps `before` one stopped at a failure GitHub stops at too: the last failed one exited, other than 127
+/// (command not found, which may be a tool this host lacks). A timeout has no exit code.
+pub fn after_failure(before: &[StepResult]) -> bool {
+    before.iter().rev().find(|s| s.status == "failed").is_some_and(|s| s.exit_code.is_some_and(|c| c != 127))
+}
+
 /// Runs the leg's steps on `host` into `out` (`ci_run::planned`'s, the same steps in order). A failed step stops the
-/// leg unless it continues on error, and the leg's deadline stops it too. Logs go in `logs`, which is
-/// `.looka/ci/<sha12>/<key>` under the root.
+/// leg unless it continues on error, and the leg's deadline stops it too; a step not run past the stop says so when
+/// GitHub would not run it either (`after_failure`). Logs go in `logs`, which is `.looka/ci/<sha12>/<key>` under the
+/// root.
 pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Path, key: &str, masks: &[String]) {
     let (mut carried, mut stopped) = (Carried::default(), false);
     for (i, (step, r)) in leg.steps.iter().zip(out.steps.iter_mut()).enumerate() {
@@ -150,6 +157,11 @@ pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Pa
             out.reason = Some("timeout".into());
         }
         stopped = timed_out || (!ok && !step.continue_on_error);
+    }
+    for i in 0..out.steps.len() {
+        if out.steps[i].status == "not-run" && after_failure(&out.steps[..i]) {
+            out.steps[i].reason = Some("after a failed step".into());
+        }
     }
 }
 

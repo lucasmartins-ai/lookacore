@@ -784,8 +784,8 @@ fn a_native_step_can_set_its_global_git_config() {
 }
 
 /// A job's `continue-on-error` stops the leg at its first failure, as GitHub stops the job, and only keeps that failure
-/// out of the exit code: the steps after it don't run on this host. Reported `continueOnError`, the failure leaves the
-/// rest of the leg not run, so not verified (2).
+/// out of the exit code: the steps after it don't run on this host, nor on GitHub, whose run is green. Reported
+/// `continueOnError`, the failure leaves the rest of the leg not run "after a failed step", which fails nothing (0).
 #[test]
 fn a_job_continue_on_error_stops_at_the_first_failure() {
     if !native_only() {
@@ -795,9 +795,9 @@ fn a_job_continue_on_error_stops_at_the_first_failure() {
     let (dir, home) = wf_repo("jobcoe", wf);
     let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
     let s = &v["legs"][0]["steps"];
-    assert_eq!((&s[0]["status"], &s[0]["exitCode"], &s[0]["continueOnError"], &s[1]["status"]), (&json!("failed"), &json!(3), &json!(true), &json!("not-run")), "{v}");
+    assert_eq!((&s[0]["status"], &s[0]["exitCode"], &s[0]["continueOnError"], &s[1]["status"], &s[1]["reason"]), (&json!("failed"), &json!(3), &json!(true), &json!("not-run"), &json!("after a failed step")), "{v}");
     assert!(!home.join("ran").exists(), "a step after the failure ran on this host");
-    assert_eq!(code, 2, "{v}");
+    assert_eq!(code, 0, "{v}");
     done(&dir, &home);
 }
 
