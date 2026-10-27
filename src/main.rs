@@ -1,7 +1,9 @@
 mod assets;
 mod blender;
 mod ci;
+mod ci_native;
 mod ci_run;
+mod ci_steps;
 mod context;
 mod contracts;
 mod detect;
@@ -58,11 +60,15 @@ usage: looka <command> [args] [--root DIR] [--json]
   gate [--hook claude|claude-start|git] [--require-trust]
                               verify --changed for the agent: blocks Claude Code from finishing, or git
                               from committing, while the changes introduce failures
+  ci [--rev REV]              run the pull_request jobs of .github/workflows at REV (default HEAD) before a
+                              push: ubuntu-* legs in Docker, macos-* legs on this Mac, windows-* left to GitHub;
+                              secrets from ~/.config/lkc/ci-secrets/<owner>/<name>.env (mode 0600);
+                              exit 1 when a step fails, 2 when not verified
   diagnose                    parse compiler/test output from stdin
   mcp                         serve all of the above as MCP tools over stdio
 ";
 
-const VALUED: &[&str] = &["root", "budget", "kinds", "component", "timeout", "pages", "for", "out", "hook", "base"];
+const VALUED: &[&str] = &["root", "budget", "kinds", "component", "timeout", "pages", "for", "out", "hook", "base", "rev"];
 
 /// Uncommitted files under root (including untracked), any type.
 fn git_changed(root: &std::path::Path) -> Vec<String> {
@@ -262,6 +268,11 @@ fn main() {
                     fmt(json, &r, || assets::render(&r))
                 }
             }
+        }
+        Some("ci") => {
+            let (c, r) = ci_native::run_all(&root, get("rev").as_deref().unwrap_or("HEAD"));
+            code = c;
+            fmt(json, &r, || ci_native::render(&root, &r))
         }
         Some("contracts") => {
             let c = contracts::contracts(&root, &detect::detect(&root));

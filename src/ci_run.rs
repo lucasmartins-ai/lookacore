@@ -2,6 +2,7 @@
 //! services in the container's network namespace, each `run:` step through `docker exec`. Logs, every secret masked,
 //! go to `.looka/ci/<sha12>/<leg key>/<n>.log`. Every container a leg starts is removed when it ends.
 
+use crate::ci_steps::{self, Host};
 use crate::expr;
 use crate::safe;
 use crate::workflow::{self, Leg, StepKind, Where};
@@ -67,14 +68,14 @@ pub fn leg_key(workflow: &str, id: &str, idx: usize) -> String {
 }
 
 /// Every non-empty secret value and each line of a multiline one, longest first, as GitHub registers them for masking.
-fn masks(secrets: &Map<String, Value>) -> Vec<String> {
+pub fn masks(secrets: &Map<String, Value>) -> Vec<String> {
     let mut m: Vec<String> = secrets.values().filter_map(Value::as_str).flat_map(|s| std::iter::once(s).chain(s.lines())).filter(|s| !s.trim().is_empty()).map(str::to_string).collect();
     m.sort_by_key(|s| std::cmp::Reverse(s.len()));
     m.dedup();
     m
 }
 
-fn mask(s: &str, masks: &[String]) -> String {
+pub fn mask(s: &str, masks: &[String]) -> String {
     masks.iter().fold(s.to_string(), |acc, m| acc.replace(m.as_str(), "***"))
 }
 
@@ -91,7 +92,7 @@ fn output(c: &mut Command) -> Result<String, String> {
     if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(why(&o.stderr)) }
 }
 
-fn docker(args: &[&str]) -> Result<String, String> {
+pub fn docker(args: &[&str]) -> Result<String, String> {
     output(Command::new("docker").args(args))
 }
 
@@ -189,85 +190,8 @@ impl Drop for EnvFile {
     }
 }
 
-/// The lines of a `$GITHUB_ENV` or `$GITHUB_OUTPUT` file, as GitHub's runner reads them: `KEY=value`, or `KEY<<DELIM`,
-/// the value's lines, then `DELIM`. `Err` is the runner's message for a malformed file, which fails the step.
-fn file_cmds(text: &str) -> Result<Vec<(String, String)>, String> {
-    let (mut out, mut lines) = (vec![], text.lines());
-    while let Some(line) = lines.next() {
-        let (eq, heredoc) = (line.find('='), line.find("<<"));
-        if line.is_empty() {
-            continue;
-        } else if let Some(e) = eq.filter(|e| heredoc.is_none_or(|h| *e < h)) {
-            if e == 0 {
-                return Err(format!("Invalid format '{line}'. Name must not be empty"));
-            }
-            out.push((line[..e].to_string(), line[e + 1..].to_string()));
-        } else if let Some(h) = heredoc {
-            let (key, delim) = (&line[..h], &line[h + 2..]);
-            if key.is_empty() || delim.is_empty() {
-                return Err(format!("Invalid format '{line}'. Name must not be empty and delimiter must not be empty"));
-            }
-            let mut value = vec![];
-            loop {
-                match lines.next() {
-                    Some(l) if l == delim => break,
-                    Some(l) => value.push(l),
-                    None => return Err(format!("Invalid value. Matching delimiter not found '{delim}'")),
-                }
-            }
-            out.push((key.to_string(), value.join("\n")));
-        } else {
-            return Err(format!("Invalid format '{line}'"));
-        }
-    }
-    Ok(out)
-}
-
-/// What steps hand to the ones after them: `$GITHUB_ENV` values and `$GITHUB_PATH` entries.
-#[derive(Default)]
-struct Carried {
-    env: BTreeMap<String, String>,
-    path: Vec<String>,
-    base_path: String, // the image's PATH, read once the first entry arrives
-}
-
-impl Carried {
-    /// A step's env: GitHub's defaults, the workflow's, job's and step's `env:`, then `$GITHUB_ENV`, which on GitHub
-    /// overrides the job's env; `$GITHUB_PATH` entries go in front of PATH, the latest first.
-    // ponytail: the planner merges step env into job env, so a step's own `env:` loses to `$GITHUB_ENV` here; split
-    // `StepKind::Run.env` by level if that matters
-    fn env_for(&self, sha: &str, n: usize, own: &Map<String, Value>) -> BTreeMap<String, String> {
-        let defaults = [("CI", "true"), ("GITHUB_ACTIONS", "true"), ("GITHUB_WORKSPACE", "/work"), ("GITHUB_SHA", sha), ("GITHUB_REF", "refs/pull/0/merge"), ("GITHUB_EVENT_NAME", "pull_request"), ("RUNNER_OS", "Linux"), ("RUNNER_ARCH", "ARM64")];
-        let mut e: BTreeMap<String, String> = defaults.map(|(k, v)| (k.to_string(), v.to_string())).into();
-        e.extend(own.iter().map(|(k, v)| (k.clone(), expr::text(v))));
-        e.extend(self.env.clone());
-        if !self.path.is_empty() {
-            e.insert("PATH".into(), self.path.iter().rev().chain([&self.base_path]).cloned().collect::<Vec<_>>().join(":"));
-        }
-        for (k, f) in [("GITHUB_ENV", "env"), ("GITHUB_PATH", "path"), ("GITHUB_OUTPUT", "output")] {
-            e.insert(k.into(), format!("/tmp/gh/{f}{n}"));
-        }
-        e
-    }
-
-    /// Reads step `n`'s `$GITHUB_*` files back. Nothing here reads `steps.*.outputs`, but a malformed `$GITHUB_OUTPUT`
-    /// still fails the step, as on GitHub.
-    fn fold(&mut self, c: &str, n: usize) -> Result<(), String> {
-        let cat = |f: &str| docker(&["exec", c, "cat", &format!("/tmp/gh/{f}{n}")]).unwrap_or_default(); // unwritten: no file
-        let env = file_cmds(&cat("env")).map_err(|e| format!("GITHUB_ENV: {e}"))?;
-        file_cmds(&cat("output")).map_err(|e| format!("GITHUB_OUTPUT: {e}"))?;
-        let path: Vec<String> = cat("path").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
-        if !path.is_empty() && self.base_path.is_empty() {
-            self.base_path = docker(&["exec", c, "printenv", "PATH"]).map_err(|e| format!("GITHUB_PATH: {e}"))?.trim().to_string();
-        }
-        self.env.extend(env);
-        self.path.extend(path);
-        Ok(())
-    }
-}
-
 /// The leg as planned, nothing run: each step `not-run`, or `skipped` with the planner's reason.
-fn planned(leg: &Leg, masks: &[String]) -> LegResult {
+pub fn planned(leg: &Leg, masks: &[String]) -> LegResult {
     let steps = leg
         .steps
         .iter()
@@ -280,11 +204,11 @@ fn planned(leg: &Leg, masks: &[String]) -> LegResult {
             StepResult { name: mask(&s.name, masks), line: s.line, status: status.into(), exit_code: None, continue_on_error: s.continue_on_error, reason: skip, duration_ms: 0, log: None, warnings: s.warnings.clone() }
         })
         .collect();
-    LegResult { workflow: leg.workflow.clone(), job: leg.job.clone(), job_line: leg.job_line, matrix: leg.matrix.clone(), at: where_str(leg.at).into(), image: leg.image.clone(), reason: leg.reason.clone(), steps }
+    LegResult { workflow: leg.workflow.clone(), job: leg.job.clone(), job_line: leg.job_line, matrix: leg.matrix.clone(), at: where_str(leg.at).into(), image: leg.image.clone(), reason: leg.reason.as_deref().map(|r| mask(r, masks)), steps }
 }
 
 /// The repo's top dir and the full sha of `rev`.
-fn commit(root: &Path, rev: &str) -> Result<(PathBuf, String), String> {
+pub fn commit(root: &Path, rev: &str) -> Result<(PathBuf, String), String> {
     if rev.is_empty() || rev.starts_with('-') {
         return Err(format!("{rev}: not a revision"));
     }
@@ -314,15 +238,16 @@ fn image(leg: &Leg, top: &Path, sha: &str) -> Result<String, String> {
     Ok(tag)
 }
 
-/// `git archive <sha> | docker exec -i <c> tar -x -C /work`: the commit, never the working tree.
-fn archive(top: &Path, sha: &str, c: &str) -> Result<(), String> {
+/// `git archive <sha> | <tar>`, `tar` extracting its stdin into the workspace: the commit, never the working tree.
+pub fn archive(top: &Path, sha: &str, tar: &mut Command) -> Result<(), String> {
     let mut git = Command::new("git").arg("-C").arg(top).args(["archive", sha]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("git: {e}"))?;
-    let tar = Command::new("docker").args(["exec", "-i", c, "tar", "-x", "-C", "/work"]).stdin(git.stdout.take().ok_or("git archive: no stdout")?).output();
+    let prog = tar.get_program().to_string_lossy().into_owned();
+    let tar = tar.stdin(git.stdout.take().ok_or("git archive: no stdout")?).output();
     let git = git.wait_with_output().map_err(|e| format!("git: {e}"))?;
     if !git.status.success() {
         return Err(format!("git archive: {}", why(&git.stderr)));
     }
-    let tar = tar.map_err(|e| format!("docker: {e}"))?;
+    let tar = tar.map_err(|e| format!("{prog}: {e}"))?;
     if !tar.status.success() {
         return Err(format!("workspace: {}", why(&tar.stderr)));
     }
@@ -375,7 +300,7 @@ fn setup(top: &Path, sha: &str, leg: &Leg, out: &mut LegResult, c: &str, labels:
     }
     output(run.args([img.as_str(), "sleep", "infinity"]))?;
     docker(&["exec", c, "mkdir", "-p", "/tmp/gh"])?;
-    archive(top, sha, c)?;
+    archive(top, sha, Command::new("docker").args(["exec", "-i", c, "tar", "-x", "-C", "/work"]))?;
     services(leg, c, labels, tmp)
 }
 
@@ -409,9 +334,33 @@ fn exec(c: &str, n: usize, script: &str, shell: &str, wd: &str, env: &EnvFile, d
     Ok((code.filter(|_| !timed_out), log, timed_out))
 }
 
+/// The job container `c`; each step's env goes in through an `EnvFile` at `tmp`.
+struct Container<'a> {
+    c: &'a str,
+    tmp: &'a Path,
+    deadline: Instant,
+}
+
+impl Host for Container<'_> {
+    fn runner(&self) -> [&str; 4] {
+        ["/work", "Linux", "ARM64", "/tmp/gh"]
+    }
+
+    fn exec(&self, n: usize, script: &str, shell: &str, wd: &str, env: &BTreeMap<String, String>) -> Result<(Option<i32>, Vec<u8>, bool), String> {
+        EnvFile::new(self.tmp, env).and_then(|f| exec(self.c, n, script, shell, wd, &f, self.deadline))
+    }
+
+    fn read(&self, path: &str) -> String {
+        docker(&["exec", self.c, "cat", path]).unwrap_or_default() // unwritten: no file
+    }
+
+    fn base_path(&self) -> Result<String, String> {
+        docker(&["exec", self.c, "printenv", "PATH"])
+    }
+}
+
 /// Runs a planned `Docker` leg; any other leg comes back as planned, with nothing run. `idx` is the leg's index in the
 /// plan (its key's fallback) and every non-empty value in `secrets` is masked as `***` in logs and in the result.
-#[allow(dead_code)] // called by `lkc ci` (Task 7)
 pub fn run_docker(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, secrets: &Map<String, Value>) -> LegResult {
     let deadline = Instant::now() + Duration::from_secs(leg.timeout_min.min(360) * 60); // GitHub's own cap: 6 h
     sweep(run_id);
@@ -437,46 +386,7 @@ pub fn run_docker(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, s
             return out;
         }
     };
-    let (mut carried, mut stopped) = (Carried::default(), false);
-    for (i, (step, r)) in leg.steps.iter().zip(out.steps.iter_mut()).enumerate() {
-        let (StepKind::Run { script, shell, wd, env }, false) = (&step.kind, stopped) else {
-            if step.kind == StepKind::Noop && !stopped {
-                r.status = "passed".into();
-            }
-            continue;
-        };
-        let (n, t) = (i + 1, Instant::now());
-        let wd = Path::new("/work").join(wd.as_deref().unwrap_or("")).display().to_string();
-        let ran = EnvFile::new(&tmp, &carried.env_for(&sha, n, env)).and_then(|f| exec(&c, n, script, shell, &wd, &f, deadline));
-        r.duration_ms = t.elapsed().as_millis() as u64;
-        let mut timed_out = false;
-        let ok = match ran {
-            Err(e) => {
-                r.reason = Some(mask(&e, &masks));
-                false
-            }
-            Ok((code, bytes, timeout)) => {
-                (r.exit_code, timed_out) = (code, timeout);
-                match safe::write(&logs.join(format!("{n}.log")), mask(&String::from_utf8_lossy(&bytes), &masks).as_bytes()) {
-                    Ok(()) => r.log = Some(format!(".looka/ci/{}/{key}/{n}.log", &sha[..12])),
-                    Err(e) => r.reason = Some(e),
-                }
-                let folded = if timeout { Err("timeout".to_string()) } else { carried.fold(&c, n) };
-                match folded {
-                    Ok(()) => code == Some(0),
-                    Err(e) => {
-                        r.reason = Some(mask(&e, &masks));
-                        false
-                    }
-                }
-            }
-        };
-        r.status = if ok { "passed" } else { "failed" }.into();
-        if timed_out {
-            out.reason = Some("timeout".into());
-        }
-        stopped = timed_out || (!ok && !step.continue_on_error);
-    }
+    ci_steps::run(&Container { c: &c, tmp: &tmp, deadline }, leg, &mut out, &sha, &logs, &key, &masks);
     out
 }
 
@@ -484,17 +394,6 @@ pub fn run_docker(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, s
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn file_commands_read_both_formats() {
-        let got = file_cmds("A=1\n\nB<<EOF\nx=y\n\nz\nEOF\nC=a<<b\nD<<E=F\nv\nE=F\n").unwrap();
-        let want = [("A", "1"), ("B", "x=y\n\nz"), ("C", "a<<b"), ("D", "v")];
-        assert_eq!(got, want.map(|(k, v)| (k.to_string(), v.to_string())));
-        assert_eq!(file_cmds("BAD\n").unwrap_err(), "Invalid format 'BAD'");
-        assert_eq!(file_cmds("=x\n").unwrap_err(), "Invalid format '=x'. Name must not be empty");
-        assert_eq!(file_cmds("K<<EOF\nnever closed\n").unwrap_err(), "Invalid value. Matching delimiter not found 'EOF'");
-        assert_eq!(file_cmds("").unwrap(), vec![]);
-    }
 
     #[test]
     fn only_old_orphans_of_a_gone_process_are_swept() {

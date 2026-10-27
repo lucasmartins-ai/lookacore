@@ -523,7 +523,7 @@ impl Planner<'_> {
         let wf_env = env_of(&self.wf["env"], &Map::new(), cx, &mut env_warn)?;
         let env = env_of(&job["env"], &wf_env, cx, &mut env_warn)?;
         let docker = leg.at == Where::Docker;
-        let services = if docker { services(job, cx, &mut env_warn)? } else { vec![] };
+        let services = services(job, cx, &mut env_warn)?; // on a native leg, only for run_native to refuse it
         let dflt = |k: &str| job["defaults"]["run"][k].as_str().or_else(|| self.wf["defaults"]["run"][k].as_str());
         let sc = Scope { cx, env: &env, warn: &env_warn, shell: dflt("shell"), wd: dflt("working-directory") };
         let lines = idx.map(|i| steps_at(&self.ls, i)).unwrap_or_default();
@@ -605,7 +605,7 @@ fn ls_tree(root: &Path, sha: &str, dir: &str) -> Result<Vec<String>, String> {
 }
 
 /// `owner/name` of an origin URL (`git@host:owner/name.git`, `https://host/owner/name`), or "".
-fn repo_slug(url: &str) -> String {
+pub fn repo_slug(url: &str) -> String {
     let u = url.trim().trim_end_matches('/');
     let u = u.strip_suffix(".git").unwrap_or(u);
     match u.rsplit(['/', ':']).take(2).collect::<Vec<_>>().as_slice() {
@@ -616,7 +616,6 @@ fn repo_slug(url: &str) -> String {
 
 /// Plans every workflow under `.github/workflows` as it is at `rev`, read with `git ls-tree` and `git show`, never
 /// from the working tree: the uncommitted edits are not what a push sends.
-#[allow(dead_code)] // called by `lkc ci` (Task 7)
 pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>) -> Result<Vec<Leg>, String> {
     if rev.is_empty() || rev.starts_with('-') {
         return Err(format!("{rev}: not a revision"));

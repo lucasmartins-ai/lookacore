@@ -1,0 +1,166 @@
+//! The steps of one leg, wherever it runs: in its job container (`ci_run`) or in a temp dir on this Mac (`ci_native`).
+//! Each `run:` step gets GitHub's env, `$GITHUB_ENV` and `$GITHUB_PATH` carry over to the steps after it, and its
+//! output, every secret masked, goes to `.looka/ci/<sha12>/<leg key>/<n>.log`.
+
+use crate::ci_run::{mask, LegResult};
+use crate::expr;
+use crate::safe;
+use crate::workflow::{Leg, StepKind};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Instant;
+
+/// Where a leg's steps run.
+pub trait Host {
+    /// `GITHUB_WORKSPACE`, `RUNNER_OS`, `RUNNER_ARCH`, and the dir that holds the step scripts and `$GITHUB_*` files.
+    fn runner(&self) -> [&str; 4];
+    /// Runs `script` as step `n` in `wd`, by `shell`, GitHub's command line with `{0}` for the script's file, until the
+    /// leg's deadline. (exit code, stdout and stderr together, timed out)
+    fn exec(&self, n: usize, script: &str, shell: &str, wd: &str, env: &BTreeMap<String, String>) -> Result<(Option<i32>, Vec<u8>, bool), String>;
+    /// A file a step wrote; "" when it wrote none.
+    fn read(&self, path: &str) -> String;
+    /// PATH before any `$GITHUB_PATH` entry.
+    fn base_path(&self) -> Result<String, String>;
+}
+
+/// The lines of a `$GITHUB_ENV` or `$GITHUB_OUTPUT` file, as GitHub's runner reads them: `KEY=value`, or `KEY<<DELIM`,
+/// the value's lines, then `DELIM`. `Err` is the runner's message for a malformed file, which fails the step.
+fn file_cmds(text: &str) -> Result<Vec<(String, String)>, String> {
+    let (mut out, mut lines) = (vec![], text.lines());
+    while let Some(line) = lines.next() {
+        let (eq, heredoc) = (line.find('='), line.find("<<"));
+        if line.is_empty() {
+            continue;
+        } else if let Some(e) = eq.filter(|e| heredoc.is_none_or(|h| *e < h)) {
+            if e == 0 {
+                return Err(format!("Invalid format '{line}'. Name must not be empty"));
+            }
+            out.push((line[..e].to_string(), line[e + 1..].to_string()));
+        } else if let Some(h) = heredoc {
+            let (key, delim) = (&line[..h], &line[h + 2..]);
+            if key.is_empty() || delim.is_empty() {
+                return Err(format!("Invalid format '{line}'. Name must not be empty and delimiter must not be empty"));
+            }
+            let mut value = vec![];
+            loop {
+                match lines.next() {
+                    Some(l) if l == delim => break,
+                    Some(l) => value.push(l),
+                    None => return Err(format!("Invalid value. Matching delimiter not found '{delim}'")),
+                }
+            }
+            out.push((key.to_string(), value.join("\n")));
+        } else {
+            return Err(format!("Invalid format '{line}'"));
+        }
+    }
+    Ok(out)
+}
+
+/// What steps hand to the ones after them: `$GITHUB_ENV` values and `$GITHUB_PATH` entries.
+#[derive(Default)]
+struct Carried {
+    env: BTreeMap<String, String>,
+    path: Vec<String>,
+    base_path: String, // the host's PATH, read once the first entry arrives
+}
+
+impl Carried {
+    /// A step's env: GitHub's defaults, the workflow's, job's and step's `env:`, then `$GITHUB_ENV`, which on GitHub
+    /// overrides the job's env; `$GITHUB_PATH` entries go in front of PATH, the latest first.
+    // ponytail: the planner merges step env into job env, so a step's own `env:` loses to `$GITHUB_ENV` here; split
+    // `StepKind::Run.env` by level if that matters
+    fn env_for(&self, host: &dyn Host, sha: &str, n: usize, own: &Map<String, Value>) -> BTreeMap<String, String> {
+        let [ws, os, arch, gh] = host.runner();
+        let defaults = [("CI", "true"), ("GITHUB_ACTIONS", "true"), ("GITHUB_WORKSPACE", ws), ("GITHUB_SHA", sha), ("GITHUB_REF", "refs/pull/0/merge"), ("GITHUB_EVENT_NAME", "pull_request"), ("RUNNER_OS", os), ("RUNNER_ARCH", arch)];
+        let mut e: BTreeMap<String, String> = defaults.map(|(k, v)| (k.to_string(), v.to_string())).into();
+        e.extend(own.iter().map(|(k, v)| (k.clone(), expr::text(v))));
+        e.extend(self.env.clone());
+        if !self.path.is_empty() {
+            e.insert("PATH".into(), self.path.iter().rev().chain([&self.base_path]).cloned().collect::<Vec<_>>().join(":"));
+        }
+        for (k, f) in [("GITHUB_ENV", "env"), ("GITHUB_PATH", "path"), ("GITHUB_OUTPUT", "output")] {
+            e.insert(k.into(), format!("{gh}/{f}{n}"));
+        }
+        e
+    }
+
+    /// Reads step `n`'s `$GITHUB_*` files back. Nothing here reads `steps.*.outputs`, but a malformed `$GITHUB_OUTPUT`
+    /// still fails the step, as on GitHub.
+    fn fold(&mut self, host: &dyn Host, n: usize) -> Result<(), String> {
+        let gh = host.runner()[3];
+        let cat = |f: &str| host.read(&format!("{gh}/{f}{n}"));
+        let env = file_cmds(&cat("env")).map_err(|e| format!("GITHUB_ENV: {e}"))?;
+        file_cmds(&cat("output")).map_err(|e| format!("GITHUB_OUTPUT: {e}"))?;
+        let path: Vec<String> = cat("path").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+        if !path.is_empty() && self.base_path.is_empty() {
+            self.base_path = host.base_path().map_err(|e| format!("GITHUB_PATH: {e}"))?.trim().to_string();
+        }
+        self.env.extend(env);
+        self.path.extend(path);
+        Ok(())
+    }
+}
+
+/// Runs the leg's steps on `host` into `out` (`ci_run::planned`'s, the same steps in order). A failed step stops the
+/// leg unless it continues on error, and the leg's deadline stops it too. Logs go in `logs`, which is
+/// `.looka/ci/<sha12>/<key>` under the root.
+pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Path, key: &str, masks: &[String]) {
+    let (mut carried, mut stopped) = (Carried::default(), false);
+    for (i, (step, r)) in leg.steps.iter().zip(out.steps.iter_mut()).enumerate() {
+        let (StepKind::Run { script, shell, wd, env }, false) = (&step.kind, stopped) else {
+            if step.kind == StepKind::Noop && !stopped {
+                r.status = "passed".into();
+            }
+            continue;
+        };
+        let (n, t) = (i + 1, Instant::now());
+        let wd = Path::new(host.runner()[0]).join(wd.as_deref().unwrap_or("")).display().to_string();
+        let ran = host.exec(n, script, shell, &wd, &carried.env_for(host, sha, n, env));
+        r.duration_ms = t.elapsed().as_millis() as u64;
+        let mut timed_out = false;
+        let ok = match ran {
+            Err(e) => {
+                r.reason = Some(mask(&e, masks));
+                false
+            }
+            Ok((code, bytes, timeout)) => {
+                (r.exit_code, timed_out) = (code, timeout);
+                match safe::write(&logs.join(format!("{n}.log")), mask(&String::from_utf8_lossy(&bytes), masks).as_bytes()) {
+                    Ok(()) => r.log = Some(format!(".looka/ci/{}/{key}/{n}.log", &sha[..12])),
+                    Err(e) => r.reason = Some(e),
+                }
+                let folded = if timeout { Err("timeout".to_string()) } else { carried.fold(host, n) };
+                match folded {
+                    Ok(()) => code == Some(0),
+                    Err(e) => {
+                        r.reason = Some(mask(&e, masks));
+                        false
+                    }
+                }
+            }
+        };
+        r.status = if ok { "passed" } else { "failed" }.into();
+        if timed_out {
+            out.reason = Some("timeout".into());
+        }
+        stopped = timed_out || (!ok && !step.continue_on_error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_commands_read_both_formats() {
+        let got = file_cmds("A=1\n\nB<<EOF\nx=y\n\nz\nEOF\nC=a<<b\nD<<E=F\nv\nE=F\n").unwrap();
+        let want = [("A", "1"), ("B", "x=y\n\nz"), ("C", "a<<b"), ("D", "v")];
+        assert_eq!(got, want.map(|(k, v)| (k.to_string(), v.to_string())));
+        assert_eq!(file_cmds("BAD\n").unwrap_err(), "Invalid format 'BAD'");
+        assert_eq!(file_cmds("=x\n").unwrap_err(), "Invalid format '=x'. Name must not be empty");
+        assert_eq!(file_cmds("K<<EOF\nnever closed\n").unwrap_err(), "Invalid value. Matching delimiter not found 'EOF'");
+        assert_eq!(file_cmds("").unwrap(), vec![]);
+    }
+}

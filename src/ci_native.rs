@@ -1,0 +1,339 @@
+//! `lkc ci`: every leg of the repo's pull_request workflows at a rev, Linux ones in Docker (`ci_run`), macOS ones on
+//! this host in a temp dir, at most 2 at a time in `needs:` order; then one verdict as an exit code.
+
+use crate::ci_run::{self, LegResult};
+use crate::ci_steps::{self, Host};
+use crate::expr;
+use crate::safe;
+use crate::workflow::{self, Leg, Where};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    pub rev: String,
+    pub duration_ms: u64,
+    pub legs: Vec<LegResult>,
+    /// why nothing ran: Docker down, the secrets file, no pull_request workflow, a bad rev
+    pub error: Option<String>,
+}
+
+/// The host env a native step keeps. The rest of lkc's env (tokens among it) stays out, as on a fresh runner.
+const KEEP: [&str; 9] = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"];
+
+fn kill_group(pgid: u32) {
+    // SAFETY: plain kill(2) on a process group this leg created and still leads (its leader is unreaped)
+    unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
+}
+
+/// A leg's temp dir: `work/` the workspace, `gh/` the step scripts, their output and the `$GITHUB_*` files. Every step
+/// joins the process group of `leader`, an idle `cat` this leg owns, so what a step leaves running (`npm start &`) lives
+/// on into the next steps, as on a runner, and is killed with the group when the leg ends. Dropping it removes the dir.
+// ponytail: a step that calls setsid escapes the group; GitHub's runner kills by process tree, add that if it bites
+struct TempDir {
+    dir: PathBuf,
+    ws: String,
+    gh: String,
+    arch: &'static str,
+    deadline: Instant,
+    leader: Child,
+}
+
+impl TempDir {
+    fn new(dir: PathBuf, deadline: Instant) -> Result<TempDir, String> {
+        // create, not create_all: a dir that is already there is not ours
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let leader = match Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).process_group(0).spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_dir(&dir);
+                return Err(format!("cat: {e}"));
+            }
+        };
+        let path = |d: &str| dir.join(d).display().to_string();
+        let arch = if std::env::consts::ARCH == "x86_64" { "X64" } else { "ARM64" };
+        let t = TempDir { ws: path("work"), gh: path("gh"), dir, arch, deadline, leader };
+        for d in [&t.ws, &t.gh] {
+            std::fs::create_dir(d).map_err(|e| format!("{d}: {e}"))?;
+        }
+        Ok(t)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        kill_group(self.leader.id());
+        let _ = self.leader.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Host for TempDir {
+    fn runner(&self) -> [&str; 4] {
+        [&self.ws, "macOS", self.arch, &self.gh]
+    }
+
+    /// The script goes to a 0600 file and the shell's command line is GitHub's with `{0}` that file, so the script,
+    /// secrets substituted into it, never shows up in `ps`. Output goes to a file too: a background process that
+    /// holds it open can't hang the step.
+    fn exec(&self, n: usize, script: &str, shell: &str, wd: &str, env: &BTreeMap<String, String>) -> Result<(Option<i32>, Vec<u8>, bool), String> {
+        let (file, out) = (format!("{}/step{n}", self.gh), format!("{}/out{n}", self.gh));
+        let create = |p: &str| std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).map_err(|e| format!("{p}: {e}"));
+        create(&file)?.write_all(script.as_bytes()).map_err(|e| format!("{file}: {e}"))?;
+        let log = create(&out)?;
+        // ponytail: split on whitespace, so a template with a quoted argument (`pwsh -command ". '{0}'"`) breaks
+        let mut argv = shell.split_whitespace().map(|a| a.replace("{0}", &file));
+        let prog = argv.next().ok_or("empty shell")?;
+        let keep = KEEP.iter().filter_map(|k| std::env::var_os(k).map(|v| (k, v)));
+        let mut cmd = Command::new(&prog);
+        cmd.args(argv).current_dir(wd).env_clear().envs(keep).envs(env).stdin(Stdio::null());
+        cmd.stdout(log.try_clone().map_err(|e| format!("{out}: {e}"))?).stderr(log).process_group(self.leader.id() as i32);
+        let mut child = cmd.spawn().map_err(|e| format!("{prog} in {wd}: {e}"))?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait());
+        });
+        let (status, timed_out) = match rx.recv_timeout(self.deadline.saturating_duration_since(Instant::now())) {
+            Ok(s) => (s, false),
+            Err(_) => {
+                kill_group(self.leader.id()); // the leg ends here: its leader goes too
+                (rx.recv().map_err(|e| e.to_string())?, true)
+            }
+        };
+        let code = status.map_err(|e| format!("{prog}: {e}"))?.code();
+        Ok((code.filter(|_| !timed_out), std::fs::read(&out).unwrap_or_default(), timed_out))
+    }
+
+    fn read(&self, path: &str) -> String {
+        std::fs::read_to_string(path).unwrap_or_default() // unwritten: no file
+    }
+
+    fn base_path(&self) -> Result<String, String> {
+        std::env::var("PATH").map_err(|e| format!("PATH: {e}"))
+    }
+}
+
+fn not_run(mut out: LegResult, why: String) -> LegResult {
+    out.at = ci_run::where_str(Where::NotRun).into();
+    out.reason = Some(why);
+    out
+}
+
+/// Runs a planned `Native` leg on this host, in a temp dir that gets the commit with `git archive | tar -x`; any other
+/// leg comes back as planned. Same `idx` and `secrets` as `run_docker`, which it mirrors.
+pub fn run_native(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, secrets: &Map<String, Value>) -> LegResult {
+    let deadline = Instant::now() + Duration::from_secs(leg.timeout_min.min(360) * 60);
+    let masks = ci_run::masks(secrets);
+    let out = ci_run::planned(leg, &masks);
+    if leg.at != Where::Native {
+        return out;
+    } else if !leg.services.is_empty() {
+        return not_run(out, "services need Linux".into()); // GitHub runs service containers on Linux runners only
+    } else if !cfg!(target_os = "macos") {
+        return not_run(out, "macOS legs need a macOS host".into());
+    }
+    let key = ci_run::leg_key(&leg.workflow, &leg.id, idx);
+    let ready = ci_run::commit(root, rev).and_then(|(top, sha)| {
+        let logs = safe::looka_dir(root, &format!("ci/{}/{key}", &sha[..12]))?;
+        let host = TempDir::new(std::env::temp_dir().join(format!("lkc-ci-{run_id}-{key}")), deadline)?;
+        ci_run::archive(&top, &sha, Command::new("tar").arg("-x").arg("-C").arg(&host.ws))?;
+        Ok((sha, logs, host))
+    });
+    let (sha, logs, host) = match ready {
+        Ok(x) => x,
+        Err(e) => return not_run(out, ci_run::mask(&e, &masks)),
+    };
+    let mut out = out;
+    ci_steps::run(&host, leg, &mut out, &sha, &logs, &key, &masks);
+    out
+}
+
+/// `KEY=value` lines of `~/.config/lkc/ci-secrets/<owner>/<name>.env`, `<owner>/<name>` from the origin remote; blank
+/// lines and `#` comments skipped. No remote or no file: no secrets. A file anyone but its owner can read is refused.
+pub fn secrets(root: &Path) -> Result<Map<String, Value>, String> {
+    let slug = workflow::git_line(root, &["config", "--get", "remote.origin.url"]).map(|u| workflow::repo_slug(&u)).unwrap_or_default();
+    let (Some((owner, name)), Some(home)) = (slug.split_once('/'), std::env::var_os("HOME")) else { return Ok(Map::new()) };
+    if [owner, name].iter().any(|p| matches!(*p, "." | "..")) {
+        return Ok(Map::new());
+    }
+    let path = Path::new(&home).join(".config/lkc/ci-secrets").join(owner).join(format!("{name}.env"));
+    let mode = match std::fs::metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(m) => m.permissions().mode() & 0o777,
+    };
+    if mode != 0o600 {
+        return Err(format!("secrets file must be mode 0600: {}", path.display()));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let lines = text.lines().map(str::trim_start).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    Ok(lines.filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_string(), Value::from(v))).collect())
+}
+
+fn local(l: &LegResult) -> bool {
+    matches!(l.at.as_str(), "docker" | "native")
+}
+
+/// A step failed and the leg did not continue past it.
+fn failed(l: &LegResult) -> bool {
+    l.steps.iter().any(|s| s.status == "failed" && !s.continue_on_error)
+}
+
+/// Why a leg can't start: a job it `needs` failed, or has no leg that passed here (not run, github-only, or not
+/// planned because its `if:` was false). `deps` are the legs of those jobs, all done.
+fn blocked(leg: &Leg, deps: &[usize], legs: &[Leg], done: &[Option<LegResult>]) -> Option<String> {
+    leg.needs.iter().find_map(|job| {
+        let theirs: Vec<&LegResult> = deps.iter().filter(|&&j| legs[j].job == *job).filter_map(|&j| done[j].as_ref()).collect();
+        if theirs.iter().any(|r| failed(r)) {
+            Some(format!("needs: {job} failed"))
+        } else if !theirs.iter().any(|r| local(r)) {
+            Some(format!("needs: {job} did not run locally"))
+        } else {
+            None
+        }
+    })
+}
+
+/// Runs the legs, at most 2 at a time; a leg starts once every leg of the jobs it needs, in its workflow, is done.
+fn schedule(root: &Path, sha: &str, legs: &[Leg], secrets: &Map<String, Value>) -> Vec<LegResult> {
+    let masks = ci_run::masks(secrets);
+    let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let run_id = &format!("{}-{millis}", std::process::id()); // the stale sweep reads the pid back
+    let deps = |i: usize| -> Vec<usize> { (0..legs.len()).filter(|&j| legs[j].workflow == legs[i].workflow && legs[i].needs.contains(&legs[j].job)).collect() };
+    let mut done: Vec<Option<LegResult>> = vec![None; legs.len()];
+    std::thread::scope(|s| {
+        let (mut pending, mut running): (Vec<usize>, Vec<(usize, std::thread::ScopedJoinHandle<LegResult>)>) = ((0..legs.len()).collect(), vec![]);
+        loop {
+            while running.len() < 2 {
+                let ready = pending.iter().position(|&i| deps(i).iter().all(|&j| done[j].is_some()));
+                // nothing ready and nothing running: a `needs:` cycle; its first leg goes on, its needs unmet
+                let Some(p) = ready.or((running.is_empty() && !pending.is_empty()).then_some(0)) else { break };
+                let i = pending.remove(p);
+                let leg = &legs[i];
+                let here = matches!(leg.at, Where::Docker | Where::Native);
+                match blocked(leg, &deps(i), legs, &done).filter(|_| here) {
+                    Some(why) => done[i] = Some(not_run(ci_run::planned(leg, &masks), why)),
+                    None if !here => done[i] = Some(ci_run::planned(leg, &masks)),
+                    None if leg.at == Where::Docker => running.push((i, s.spawn(move || ci_run::run_docker(root, sha, run_id, i, leg, secrets)))),
+                    None => running.push((i, s.spawn(move || run_native(root, sha, run_id, i, leg, secrets)))),
+                }
+            }
+            if running.is_empty() {
+                break;
+            }
+            // ponytail: polls every 100 ms; a channel would hang for good if a runner panicked
+            let p = loop {
+                match running.iter().position(|(_, h)| h.is_finished()) {
+                    Some(p) => break p,
+                    None => std::thread::sleep(Duration::from_millis(100)),
+                }
+            };
+            let (i, h) = running.swap_remove(p);
+            done[i] = Some(h.join().unwrap_or_else(|_| not_run(ci_run::planned(&legs[i], &masks), "lkc: the runner panicked".into())));
+        }
+    });
+    done.into_iter().flatten().collect()
+}
+
+fn legs(root: &Path, rev: &str, report: &mut Report) -> Result<Vec<LegResult>, String> {
+    let (_, sha) = ci_run::commit(root, rev)?;
+    report.rev = sha.clone();
+    let secrets = secrets(root)?;
+    let legs = workflow::plan(root, &sha, &secrets)?;
+    if legs.is_empty() {
+        return Err("no workflow runs on pull_request".into());
+    }
+    if legs.iter().any(|l| l.at == Where::Docker) {
+        ci_run::docker(&["info", "--format", "{{.ServerVersion}}"]).map_err(|e| format!("docker is not running: {e}"))?;
+    }
+    Ok(schedule(root, &sha, &legs, &secrets))
+}
+
+/// 1 when a step failed (other than 127, command not found) and its leg did not continue; else 2 (not verified) when
+/// nothing ran, a leg or step is not-run or skipped, or a step's command was not found; else 0. Legs left to GitHub
+/// count for nothing either way.
+fn verdict(r: &Report) -> i32 {
+    let steps = || r.legs.iter().flat_map(|l| &l.steps);
+    let hard: Vec<_> = steps().filter(|s| s.status == "failed" && !s.continue_on_error).collect();
+    if r.error.is_some() {
+        2
+    } else if hard.iter().any(|s| s.exit_code != Some(127)) {
+        1
+    } else if !hard.is_empty() || r.legs.iter().any(|l| l.at == "not-run") || steps().any(|s| matches!(s.status.as_str(), "not-run" | "skipped")) || !r.legs.iter().any(local) {
+        2
+    } else {
+        0
+    }
+}
+
+/// Every leg at `rev`, and the verdict as an exit code.
+pub fn run_all(root: &Path, rev: &str) -> (i32, Report) {
+    let t = Instant::now();
+    let mut r = Report { rev: rev.to_string(), duration_ms: 0, legs: vec![], error: None };
+    match legs(root, rev, &mut r) {
+        Ok(legs) => r.legs = legs,
+        Err(e) => r.error = Some(e),
+    }
+    r.duration_ms = t.elapsed().as_millis() as u64;
+    (verdict(&r), r)
+}
+
+/// One line per leg and one per failed step, every secret masked.
+pub fn render(root: &Path, r: &Report) -> String {
+    let masks = secrets(root).map(|s| ci_run::masks(&s)).unwrap_or_default();
+    let mut out = r.error.as_ref().map(|e| format!("lkc ci: NOT VERIFIED: {e}\n")).unwrap_or_default();
+    for l in &r.legs {
+        let matrix: Vec<String> = l.matrix.iter().map(|(k, v)| format!("{k}={}", expr::text(v))).collect();
+        let matrix = if matrix.is_empty() { String::new() } else { format!(" ({})", matrix.join(", ")) };
+        let skipped = l.steps.iter().filter(|s| s.status == "skipped").count();
+        let state = match (local(l), &l.reason) {
+            (true, _) => [if failed(l) { "failed".to_string() } else { "passed".to_string() }, if skipped > 0 { format!(", {skipped} step(s) skipped") } else { String::new() }, l.reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default()].concat(),
+            (false, Some(why)) => why.clone(),
+            (false, None) => "runs on GitHub only".into(),
+        };
+        out += &format!("{:<11} {}:{} {}{matrix}: {state}\n", l.at, l.workflow, l.job_line, l.job);
+        for s in l.steps.iter().filter(|s| s.status == "failed") {
+            let code = s.exit_code.map_or("no exit code".to_string(), |c| format!("exit {c}"));
+            let coe = if s.continue_on_error { " (continue-on-error)" } else { "" };
+            let why = s.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default();
+            let log = s.log.as_ref().map(|p| format!(", log {p}")).unwrap_or_default();
+            out += &format!("  failed {}:{} {}: {code}{coe}{why}{log}\n", l.workflow, s.line, s.name);
+        }
+    }
+    ci_run::mask(&out, &masks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ci_run::StepResult;
+
+    fn leg(at: &str, steps: &[(&str, Option<i32>, bool)]) -> LegResult {
+        let steps = steps.iter().map(|&(status, exit_code, continue_on_error)| StepResult { name: "s".into(), line: 1, status: status.into(), exit_code, continue_on_error, reason: None, duration_ms: 0, log: None, warnings: vec![] }).collect();
+        LegResult { workflow: "w".into(), job: "j".into(), job_line: 1, matrix: Map::new(), at: at.into(), image: None, reason: None, steps }
+    }
+
+    #[test]
+    fn verdict_follows_the_exit_code_rule() {
+        let v = |legs: Vec<LegResult>| verdict(&Report { rev: "x".into(), duration_ms: 0, legs, error: None });
+        let ok = || leg("native", &[("passed", Some(0), false)]);
+        assert_eq!(v(vec![ok(), leg("github-only", &[])]), 0, "github-only legs alone don't make it 2");
+        assert_eq!(v(vec![leg("docker", &[("failed", Some(3), true), ("passed", Some(0), false)])]), 0, "continue-on-error");
+        assert_eq!(v(vec![leg("docker", &[("failed", Some(1), false), ("not-run", None, false)]), leg("not-run", &[])]), 1);
+        assert_eq!(v(vec![leg("docker", &[("failed", None, false)])]), 1, "a timeout or a malformed $GITHUB_ENV fails");
+        assert_eq!(v(vec![leg("docker", &[("failed", Some(127), false)])]), 2, "command not found: not verified");
+        assert_eq!(v(vec![ok(), leg("docker", &[("skipped", None, false)])]), 2);
+        assert_eq!(v(vec![ok(), leg("not-run", &[])]), 2);
+        assert_eq!(v(vec![leg("github-only", &[])]), 2, "nothing ran here");
+        assert_eq!(verdict(&Report { rev: "x".into(), duration_ms: 0, legs: vec![], error: Some("docker is not running".into()) }), 2);
+    }
+}

@@ -4,6 +4,9 @@
 #[path = "../src/ci_run.rs"]
 mod ci_run;
 #[allow(dead_code)]
+#[path = "../src/ci_steps.rs"]
+mod ci_steps;
+#[allow(dead_code)]
 #[path = "../src/expr.rs"]
 mod expr;
 #[allow(dead_code)]
@@ -253,4 +256,176 @@ fn timeout_fails_the_running_step() {
     assert_eq!(r.steps[0].reason.as_deref(), Some("timeout"));
     assert_eq!(left_over(&id), "");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- `lkc ci`, end to end through the CLI ----
+
+/// A repo with `wf` committed as `.github/workflows/ci.yml`, origin `acme/<name>` and an untracked `.env`; and the
+/// HOME `lkc ci` reads its secrets file from, beside it.
+fn wf_repo(name: &str, wf: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("lkc-ci-test-{}-{name}", std::process::id()));
+    let home = dir.with_extension("home");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(dir.join(".github/workflows/ci.yml"), wf).unwrap();
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["remote", "add", "origin", &format!("git@github.com:acme/{name}.git")]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "init"]);
+    std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+    (dir, home)
+}
+
+/// `<home>/.config/lkc/ci-secrets/acme/<name>.env`, holding `text`, at `mode`.
+fn secrets_file(home: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = home.join(format!(".config/lkc/ci-secrets/acme/{name}.env"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    path
+}
+
+/// `lkc ci <args>` in `dir` with HOME at `home`, plus `env`: (exit code, stdout).
+fn lkc_ci(dir: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_lkc"));
+    c.arg("ci").args(args).current_dir(dir).env("HOME", home).envs(env.iter().copied());
+    if let (Some(h), None) = (std::env::var_os("HOME"), std::env::var_os("DOCKER_CONFIG")) {
+        c.env("DOCKER_CONFIG", Path::new(&h).join(".docker")); // the docker CLI's context lives in the real HOME
+    }
+    let o = c.output().unwrap();
+    (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+fn ci_json(dir: &Path, home: &Path, env: &[(&str, &str)]) -> (i32, Value) {
+    let (code, out) = lkc_ci(dir, home, &["--json"], env);
+    (code, serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}")))
+}
+
+fn done(dir: &Path, home: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+const NO_DOCKER: (&str, &str) = ("DOCKER_HOST", "unix:///nonexistent.sock");
+
+#[test]
+fn secrets_file_must_be_0600() {
+    let (dir, home) = wf_repo("mode", "on: pull_request\njobs:\n  t:\n    runs-on: macos-latest\n    steps:\n      - run: true\n");
+    let path = secrets_file(&home, "mode", "TOK=x\n", 0o644);
+    let (code, v) = ci_json(&dir, &home, &[]);
+    let want = format!("secrets file must be mode 0600: {}", path.display());
+    assert_eq!((code, &v["error"], &v["legs"]), (2, &json!(want), &json!([])), "{v}");
+    done(&dir, &home);
+}
+
+#[test]
+fn missing_secret_is_empty_with_a_warning() {
+    if !docker_up() {
+        return;
+    }
+    let (dir, home) = wf_repo("nope", "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: test -z \"${{ secrets.NOPE }}\"\n");
+    let (code, v) = ci_json(&dir, &home, &[]);
+    let s = &v["legs"][0]["steps"][0];
+    assert_eq!((code, &v["legs"][0]["where"], &s["status"]), (0, &json!("docker"), &json!("passed")), "{v}");
+    assert_eq!(s["warnings"], json!(["secret NOPE was empty"]));
+    done(&dir, &home);
+}
+
+#[test]
+fn docker_down_is_not_verified() {
+    let (dir, home) = wf_repo("down", "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n");
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    assert_eq!((code, &v["legs"]), (2, &json!([])), "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.starts_with("docker is not running")), "{v}");
+    done(&dir, &home);
+}
+
+#[test]
+fn nothing_to_run_is_not_verified() {
+    let (dir, home) = wf_repo("push", "on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n");
+    let (code, v) = ci_json(&dir, &home, &[]);
+    assert_eq!((code, &v["error"], &v["legs"]), (2, &json!("no workflow runs on pull_request"), &json!([])), "{v}");
+    done(&dir, &home);
+}
+
+#[test]
+fn native_leg_runs_on_macos() {
+    if !cfg!(target_os = "macos") {
+        println!("skipped: native legs run on a macOS host only");
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  mac:\n    runs-on: macos-latest\n    steps:\n      - run: test \"$RUNNER_OS\" = macOS\n      - run: echo FOO=bar >> \"$GITHUB_ENV\"\n      - run: test \"$FOO\" = bar && test -f .github/workflows/ci.yml && test ! -e .env && pwd\n";
+    let (dir, home) = wf_repo("native", wf);
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]); // Docker down: a native-only repo still runs
+    let leg = &v["legs"][0];
+    let statuses: Vec<&Value> = leg["steps"].as_array().unwrap().iter().map(|s| &s["status"]).collect();
+    assert_eq!((code, &leg["where"], statuses), (0, &json!("native"), vec![&json!("passed"); 3]), "{v}");
+    let log = std::fs::read_to_string(dir.join(leg["steps"][2]["log"].as_str().unwrap())).unwrap();
+    let ws = log.lines().last().unwrap();
+    assert!(ws.contains("lkc-ci-") && !Path::new(ws).exists(), "the workspace {ws} is removed");
+    done(&dir, &home);
+}
+
+#[test]
+fn native_leg_with_services_is_not_run() {
+    let wf = "on: pull_request\njobs:\n  mac:\n    runs-on: macos-latest\n    services:\n      db:\n        image: postgres:16\n    steps:\n      - run: true\n";
+    let (dir, home) = wf_repo("services", wf);
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    let leg = &v["legs"][0];
+    assert_eq!((code, &leg["where"], &leg["reason"], &leg["steps"][0]["status"]), (2, &json!("not-run"), &json!("services need Linux"), &json!("not-run")), "{v}");
+    done(&dir, &home);
+}
+
+#[test]
+fn needs_order_is_respected() {
+    if !docker_up() {
+        return;
+    }
+    let job = |name: &str, extra: &str, run: &str| format!("  {name}:\n{extra}    runs-on: ubuntu-latest\n    steps:\n      - run: {run}\n");
+    let wf = ["on: pull_request\njobs:\n".to_string(), job("b", "    needs: a\n", "echo b"), job("a", "", "exit 1"), job("c", "    needs: [pushonly]\n", "echo c"), job("pushonly", "    if: github.event_name == 'push'\n", "echo p")].concat();
+    let (dir, home) = wf_repo("needs", &wf);
+    let (code, v) = ci_json(&dir, &home, &[]);
+    let legs = v["legs"].as_array().unwrap();
+    let jobs: Vec<&Value> = legs.iter().map(|l| &l["job"]).collect();
+    assert_eq!((code, jobs), (1, vec![&json!("a"), &json!("b"), &json!("c")]), "{v}");
+    assert_eq!((&legs[0]["steps"][0]["status"], &legs[0]["steps"][0]["exitCode"]), (&json!("failed"), &json!(1)));
+    assert_eq!((&legs[1]["where"], &legs[1]["reason"], &legs[1]["steps"][0]["status"]), (&json!("not-run"), &json!("needs: a failed"), &json!("not-run")));
+    assert_eq!((&legs[2]["where"], &legs[2]["reason"]), (&json!("not-run"), &json!("needs: pushonly did not run locally")));
+    done(&dir, &home);
+}
+
+/// The `--json` shape LookATester's `ci` check reads, pinned; and the human output, one line per leg and per failed
+/// step, with secrets masked in both.
+#[test]
+fn json_report_shape_is_pinned() {
+    let wf = "on: pull_request\njobs:\n  mac:\n    runs-on: macos-latest\n    steps:\n      - name: greet ${{ secrets.TOK }}\n        run: echo \"hi ${{ secrets.TOK }}\" && exit 4\n";
+    let (dir, home) = wf_repo("shape", wf);
+    secrets_file(&home, "shape", "# a comment\n\nTOK=s3cr3t-v4lue\n", 0o600);
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&v), ["durationMs", "error", "legs", "rev"], "{v}");
+    assert_eq!(keys(&v["legs"][0]), ["image", "job", "jobLine", "matrix", "reason", "steps", "where", "workflow"]);
+    assert_eq!(keys(&v["legs"][0]["steps"][0]), ["continueOnError", "durationMs", "exitCode", "line", "log", "name", "reason", "status", "warnings"]);
+    let sha = String::from_utf8(Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap();
+    assert_eq!((&v["rev"], &v["error"], v["durationMs"].is_u64()), (&json!(sha.trim()), &Value::Null, true));
+    let (leg, step) = (&v["legs"][0], &v["legs"][0]["steps"][0]);
+    assert_eq!((&leg["workflow"], &leg["job"], &leg["jobLine"], &leg["matrix"]), (&json!(".github/workflows/ci.yml"), &json!("mac"), &json!(3), &json!({})));
+    assert_eq!((&step["name"], &step["line"], &step["continueOnError"]), (&json!("greet ***"), &json!(6), &json!(false)));
+    let (hcode, human) = lkc_ci(&dir, &home, &[], &[NO_DOCKER]);
+    assert!(!v.to_string().contains("s3cr3t") && !human.contains("s3cr3t"), "{v}\n{human}");
+    if !cfg!(target_os = "macos") {
+        assert_eq!((code, hcode, &leg["where"]), (2, 2, &json!("not-run")), "{v}");
+        return done(&dir, &home);
+    }
+    assert_eq!((code, hcode, &leg["where"], &step["status"], &step["exitCode"]), (1, 1, &json!("native"), &json!("failed"), &json!(4)), "{v}");
+    let log = std::fs::read_to_string(dir.join(step["log"].as_str().unwrap())).unwrap();
+    assert_eq!(log, "hi ***\n");
+    let lines: Vec<&str> = human.lines().collect();
+    assert_eq!(lines.len(), 2, "one leg, one failed step: {human}");
+    assert!(lines[0].starts_with("native") && lines[0].contains("mac") && lines[0].contains("failed"), "{human}");
+    assert!(lines[1].contains("greet ***") && lines[1].contains("exit 4") && lines[1].contains(":6"), "{human}");
+    done(&dir, &home);
 }
