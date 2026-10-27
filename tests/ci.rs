@@ -621,6 +621,21 @@ fn setup_actions_check_the_host_toolchain_on_native_legs() {
     done(&dir, &home);
 }
 
+/// A native step runs as on a runner, which has no user git config or gh login: the user's `~/.gitconfig` (its global
+/// hooks, which would run LookATester and so `lkc ci` again on a step's push, and its gh credential helper) stays out.
+#[test]
+fn native_steps_get_no_user_git_or_gh_config() {
+    if !native_only() {
+        return;
+    }
+    let check = "      - run: |\n          test -z \"$(git config --global --get core.hooksPath)\"\n          test -z \"$(git config --get core.hooksPath)\"\n          test -z \"$(git config --get-urlmatch credential.helper https://github.com)\"\n          test \"$GIT_TERMINAL_PROMPT\" = 0 && test \"$GIT_CONFIG_NOSYSTEM\" = 1\n          test -n \"$GH_CONFIG_DIR\" && test ! -e \"$GH_CONFIG_DIR/hosts.yml\"\n";
+    let (dir, home) = wf_repo("gitcfg", &format!("on: pull_request\njobs:\n  mac:\n    runs-on: macos-latest\n    steps:\n{check}"));
+    std::fs::write(home.join(".gitconfig"), "[core]\n\thooksPath = /nonexistent/hooks\n[credential \"https://github.com\"]\n\thelper = !gh auth git-credential\n").unwrap();
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    assert_eq!((code, &v["legs"][0]["steps"][0]["status"]), (0, &json!("passed")), "{v}");
+    done(&dir, &home);
+}
+
 /// Names in `tmp` that start `lkc-ci-<pid>-`: what run `pid` left there.
 fn left_by(tmp: &Path, pid: u32) -> Vec<String> {
     let prefix = format!("lkc-ci-{pid}-");
