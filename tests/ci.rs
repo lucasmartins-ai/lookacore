@@ -43,7 +43,8 @@ fn left_over(run_id: &str) -> String {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let o = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+    // no global hooks: the dev machine's call the installed lkc
+    let o = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]).args(args).output().unwrap();
     assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
 }
 
@@ -508,26 +509,74 @@ fn export_ignore_does_not_thin_the_workspace() {
     done(&dir, &home);
 }
 
-/// On both kinds of leg the workspace is a git repo, as `actions/checkout` leaves it with `fetch-depth: 1`: shallow,
-/// HEAD at the commit (here no branch's tip), `git log -- <path>` works, origin the GitHub URL.
+/// What `actions/checkout` leaves with `fetch-depth: 1`, checked by a step: the index matches the files, even to
+/// plumbing that doesn't refresh it (first: `git status` would refresh it), shallow, HEAD at the commit, `git log --
+/// <path>` works, origin the GitHub URL.
+const GIT_WS: &str = "          set -x\n          git diff-index --quiet HEAD\n          test \"$(git rev-parse HEAD)\" = \"$GITHUB_SHA\"\n          test \"$(git rev-parse --is-shallow-repository)\" = true\n          git log -1 --format=%cI -- 'dir/b.txt' | grep -q T\n          test \"$(git remote get-url origin)\" = \"https://github.com/${{ github.repository }}\"\n          test -z \"$(git status --porcelain)\"\n";
+
+/// A runner's filesystem is case-sensitive: none of the macOS host's `git init` settings.
+const GIT_WS_LINUX: &str = "          test \"$(git config --get core.ignorecase)\" != true\n          test \"$(git config --get core.precomposeunicode)\" != true\n";
+
+/// A workflow with one job per leg this host can run, each a `run: |` step of `check`: `linux` (Docker, plus `linux`)
+/// when Docker is up, `mac` (native) on a macOS host. `None`, said, when it can run neither: a native leg needs no Docker.
+fn local_jobs(check: &str, linux: &str) -> Option<String> {
+    let job = |name: &str, os: &str, extra: &str| format!("  {name}:\n    runs-on: {os}\n    steps:\n      - name: check\n        run: |\n{check}{extra}");
+    let mut jobs = vec![];
+    if docker_up() {
+        jobs.push(job("linux", "ubuntu-latest", linux));
+    }
+    if cfg!(target_os = "macos") {
+        jobs.push(job("mac", "macos-latest", ""));
+    }
+    if jobs.is_empty() {
+        println!("skipped: neither Docker nor a macOS host");
+        return None;
+    }
+    Some(format!("on: pull_request\njobs:\n{}", jobs.concat()))
+}
+
+/// `lkc ci --json --rev HEAD~1` with `env`, asserting it ran every leg and each passed.
+fn all_pass_at_parent(dir: &Path, home: &Path, env: &[(&str, &str)]) {
+    let (code, out) = lkc_ci(dir, home, &["--json", "--rev", "HEAD~1"], env);
+    let v: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    let legs = v["legs"].as_array().unwrap();
+    let ok = legs.iter().all(|l| matches!(l["where"].as_str(), Some("docker" | "native")) && l["steps"][0]["status"] == "passed");
+    assert!(code == 0 && !legs.is_empty() && ok, "{v}");
+}
+
+/// On both kinds of leg the workspace is a git repo, as `actions/checkout` leaves it, here at a commit that is no
+/// branch's tip.
 #[test]
 fn the_workspace_is_a_shallow_clone_on_every_leg() {
-    if !docker_up() {
-        return;
-    }
-    let check = "      - run: |\n          test \"$(git rev-parse HEAD)\" = \"$GITHUB_SHA\"\n          test \"$(git rev-parse --is-shallow-repository)\" = true\n          git log -1 --format=%cI -- 'dir/b.txt' | grep -q T\n          test \"$(git remote get-url origin)\" = https://github.com/acme/gitws\n          test -z \"$(git status --porcelain)\"\n";
-    let job = |name: &str, os: &str| format!("  {name}:\n    runs-on: {os}\n    steps:\n{check}");
-    let wf = ["on: pull_request\njobs:\n".to_string(), job("linux", "ubuntu-latest"), job("mac", "macos-latest")].concat();
+    let Some(wf) = local_jobs(GIT_WS, GIT_WS_LINUX) else { return };
     let (dir, home) = wf_repo("gitws", &wf);
     commit_files(&dir, &[("dir/b.txt", "b\n")]);
     commit_files(&dir, &[("c.txt", "c\n")]);
-    let (code, out) = lkc_ci(&dir, &home, &["--json", "--rev", "HEAD~1"], &[]);
-    let v: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
-    let status = |i: usize| (&v["legs"][i]["where"], &v["legs"][i]["steps"][0]["status"]);
-    assert_eq!(status(0), (&json!("docker"), &json!("passed")), "{v}");
-    if cfg!(target_os = "macos") {
-        assert_eq!((code, status(1)), (0, (&json!("native"), &json!("passed"))), "{v}");
-    }
+    all_pass_at_parent(&dir, &home, &[]);
+    done(&dir, &home);
+}
+
+/// What a run must leave as it was in the source repo: HEAD, refs, objects, local config, the shallow file, the index.
+fn repo_state(dir: &Path) -> (String, Vec<u8>) {
+    let out = |args: &[&str]| String::from_utf8_lossy(&Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().stdout).into_owned();
+    let git = [out(&["symbolic-ref", "-q", "HEAD"]), out(&["rev-parse", "HEAD"]), out(&["for-each-ref"]), out(&["count-objects", "-v"]), out(&["config", "--local", "--list"])].concat();
+    (format!("{git}shallow={}", dir.join(".git/shallow").exists()), std::fs::read(dir.join(".git/index")).unwrap())
+}
+
+/// From a git hook, `lkc ci` inherits the hook's `GIT_DIR` and `GIT_INDEX_FILE`, absolute and naming the source repo.
+/// The workspace still gets a `.git` of its own, and the source repo is left as it was.
+#[test]
+fn a_git_hook_env_does_not_reach_the_source_repo() {
+    let Some(wf) = local_jobs(GIT_WS, GIT_WS_LINUX) else { return };
+    let (dir, home) = wf_repo("hookenv", &wf);
+    commit_files(&dir, &[("dir/b.txt", "b\n")]);
+    commit_files(&dir, &[("c.txt", "c\n")]);
+    let before = repo_state(&dir);
+    let (git_dir, index) = (dir.join(".git").display().to_string(), dir.join(".git/index").display().to_string());
+    all_pass_at_parent(&dir, &home, &[("GIT_DIR", &git_dir), ("GIT_INDEX_FILE", &index)]);
+    let after = repo_state(&dir);
+    assert_eq!(after.0, before.0, "the source repo's HEAD, refs, objects, config or shallow file changed");
+    assert!(after.1 == before.1, "the source repo's index changed");
     done(&dir, &home);
 }
 

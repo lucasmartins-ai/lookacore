@@ -247,32 +247,35 @@ pub fn checkout(top: &Path, sha: &str, dir: &Path) -> Result<(), String> {
     let mut prefix = std::ffi::OsString::from("--prefix=");
     prefix.push(dir);
     prefix.push("/");
-    let git = |args: &[&std::ffi::OsStr]| {
-        let o = Command::new("git").arg("-C").arg(top).args(args).env("GIT_INDEX_FILE", &index).output().map_err(|e| format!("git: {e}"))?;
-        if o.status.success() { Ok(()) } else { Err(format!("git {}: {}", args[0].to_string_lossy(), why(&o.stderr))) }
-    };
-    let done = git(&["read-tree".as_ref(), sha.as_ref()]).and_then(|_| git(&["checkout-index".as_ref(), "-a".as_ref(), &prefix]));
+    let done = git_at(top, Some(&index), &["read-tree", sha]).and_then(|_| git_at(top, Some(&index), &["checkout-index".as_ref(), "-a".as_ref(), prefix.as_os_str()]));
     let _ = std::fs::remove_file(&index);
     done.and_then(|_| clone_one(top, sha, dir))
+}
+
+/// `git -C <at> <args>` that takes nothing from around it: no `GIT_*` env (lkc may run from a git hook, whose absolute
+/// `GIT_DIR` or `GIT_INDEX_FILE` would aim it at the source repo), none of the user's hooks, and no reflog, which would
+/// hold the user's name. `index` is its `GIT_INDEX_FILE`.
+fn git_at<S: AsRef<std::ffi::OsStr>>(at: &Path, index: Option<&std::ffi::OsStr>, args: &[S]) -> Result<(), String> {
+    let mut c = Command::new("git");
+    c.args(["-c", "core.hooksPath=/dev/null", "-c", "core.logAllRefUpdates=false", "-C"]).arg(at).args(args);
+    for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("GIT_")) {
+        c.env_remove(k);
+    }
+    c.envs(index.map(|i| ("GIT_INDEX_FILE", i)));
+    let o = c.output().map_err(|e| format!("git: {e}"))?;
+    let name = args.first().map_or(String::new(), |a| a.as_ref().to_string_lossy().into_owned());
+    if o.status.success() { Ok(()) } else { Err(format!("git {name}: {}", why(&o.stderr))) }
 }
 
 /// `dir/.git`, a shallow repo of the one commit: HEAD detached at it, an index that matches the files already in `dir`,
 /// and `origin` the GitHub URL `github.repository` comes from (none without one). The commit is fetched from `top`,
 /// whose upload-pack hands over a commit no ref points at only when told to; `top` gets no object, ref or config. No
-/// alternates: the container can't see `top`, and a native workspace must not need it afterwards.
+/// alternates: the container can't see `top`, and a native workspace must not need it afterwards. Nothing of this host
+/// goes in: no template, no `FETCH_HEAD` (the source's path), no reflog.
 fn clone_one(top: &Path, sha: &str, dir: &Path) -> Result<(), String> {
-    let git = |args: &[&str]| {
-        let mut c = Command::new("git");
-        c.args(["-c", "core.hooksPath=/dev/null", "-C"]).arg(dir).args(args); // the user's hooks are not this repo's
-        // lkc may run from a git hook, whose GIT_DIR or GIT_INDEX_FILE would aim these at the source repo
-        for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("GIT_")) {
-            c.env_remove(k);
-        }
-        let o = c.output().map_err(|e| format!("git: {e}"))?;
-        if o.status.success() { Ok(()) } else { Err(format!("git {}: {}", args[0], why(&o.stderr))) }
-    };
-    git(&["init", "-q"])?;
-    git(&["fetch", "-q", "--depth=1", "--no-tags", "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack", &top.to_string_lossy(), sha])?;
+    let git = |args: &[&str]| git_at(dir, None, args);
+    git(&["init", "-q", "--template="])?;
+    git(&["fetch", "-q", "--no-write-fetch-head", "--depth=1", "--no-tags", "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack", &top.to_string_lossy(), sha])?;
     git(&["update-ref", "--no-deref", "HEAD", sha])?;
     git(&["read-tree", "HEAD"])?;
     git(&["update-index", "-q", "--refresh"])?;
@@ -282,6 +285,11 @@ fn clone_one(top: &Path, sha: &str, dir: &Path) -> Result<(), String> {
         _ => Ok(()),
     }
 }
+
+/// Run in the job container once the workspace is in: the index's stat data, which tar can't carry, refreshed where
+/// the files now are; and the settings `git init` writes on a Mac's case-insensitive filesystem, which a Linux
+/// runner's checkout doesn't have (`ignorecase` would make `Foo` and `foo` one path). An image without git needs neither.
+const IN_CONTAINER: &str = "command -v git >/dev/null || exit 0; git config --unset core.ignorecase; git config --unset core.precomposeunicode; git update-index -q --refresh";
 
 /// `tar -c | docker exec -i <c> tar -x` from `dir` into `/work`: the files root's and without macOS metadata (`._*`
 /// files, xattrs), as on a runner.
@@ -304,11 +312,14 @@ fn stream(dir: &Path, c: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The commit checked out on this host in `dir`, then streamed into the container; `dir` is removed whatever happens.
+/// The commit checked out on this host in `dir`, then streamed into the container and `IN_CONTAINER` run there, as the
+/// image's user, whom tar extracted as and the steps run as (root in every mapped image); `dir` is removed whatever
+/// happens.
 fn workspace(top: &Path, sha: &str, c: &str, dir: &Path) -> Result<(), String> {
     // create, not create_all: a dir that is already there is not ours to remove
     std::fs::DirBuilder::new().mode(0o700).create(dir).map_err(|e| format!("workspace: {}: {e}", dir.display()))?;
-    let done = checkout(top, sha, dir).and_then(|_| stream(dir, c));
+    let fix = || docker(&["exec", "-w", "/work", c, "sh", "-c", IN_CONTAINER]).map(drop).map_err(|e| format!("workspace: {e}"));
+    let done = checkout(top, sha, dir).and_then(|_| stream(dir, c)).and_then(|_| fix());
     let _ = std::fs::remove_dir_all(dir);
     done
 }
@@ -482,7 +493,8 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let o = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+        // no global hooks: the dev machine's call the installed lkc
+        let o = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]).args(args).output().unwrap();
         assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
@@ -522,6 +534,11 @@ mod tests {
         assert_eq!(git(&ws, &["remote", "get-url", "origin"]), "https://github.com/acme/app");
         assert_eq!(git(&ws, &["status", "--porcelain"]), "", "the index matches the files");
         assert!(!ws.join("c.txt").exists() && !ws.join(".git/objects/info/alternates").exists());
+        // nothing of this host goes into the container: the source's path (FETCH_HEAD), the user's name (a reflog),
+        // their git template (hooks)
+        let leaked = Command::new("grep").arg("-rqF").arg(base.file_name().unwrap()).arg(ws.join(".git")).status().unwrap();
+        assert_eq!(leaked.code(), Some(1), "the source path is in .git");
+        assert!(!ws.join(".git/logs").exists() && !ws.join(".git/hooks").exists());
         assert_eq!(source_state(&src), before, "the source repo is untouched");
         git(&src, &["remote", "set-url", "origin", "/some/local/path"]);
         let ws2 = base.join("ws2");

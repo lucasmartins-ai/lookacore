@@ -24,7 +24,7 @@ pub struct Report {
     pub rev: String,
     pub duration_ms: u64,
     pub legs: Vec<LegResult>,
-    /// why nothing ran: Docker down, the secrets file, no pull_request workflow, a bad rev
+    /// why nothing ran: Docker down, the secrets or vars file, no pull_request workflow, a bad rev
     pub error: Option<String>,
 }
 

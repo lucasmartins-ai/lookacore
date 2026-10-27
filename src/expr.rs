@@ -231,10 +231,10 @@ fn get_ci<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {
     m.get(k).or_else(|| m.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v))
 }
 
-/// A context path. An unknown property of `env`, `matrix`, `secrets`, `vars` or `github.event` is null, as on GitHub
-/// (a missing secret or var is also noted in `warn`). `github` and `runner` have fields with real values that lkc does
-/// not provide (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any other context
-/// (`steps`, `needs`, `inputs`, ...) is an error: all of these name the whole path.
+/// A context path. An unknown property of `env`, `matrix`, `secrets` or `github.event` is null, and an unset var is
+/// `''`, as on GitHub (a missing secret or var is also noted in `warn`). `github` and `runner` have fields with real
+/// values that lkc does not provide (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any
+/// other context (`steps`, `needs`, `inputs`, ...) is an error: all of these name the whole path.
 fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
     let mut segs = p.split('.');
     let head = segs.next().unwrap_or("").to_ascii_lowercase();
@@ -260,6 +260,9 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
         let w = format!("{what} {first} was empty");
         if !warn.contains(&w) {
             warn.push(w);
+        }
+        if what == "var" {
+            return Ok(Value::String(String::new())); // what GitHub gives for an unset var
         }
     }
     for s in segs {
@@ -465,8 +468,11 @@ mod tests {
         let s = interpolate_warn("${{ vars.GATE }}|${{ vars.gate }}|${{ vars.NOPE }}|${{ vars.NOPE }}", &c, &mut w).unwrap();
         assert_eq!((s.as_str(), w), ("on|on||", vec!["var NOPE was empty".to_string()]));
         let mut w = vec![];
-        assert_eq!(eval_warn("vars.LH_GATE", &c, &mut w).unwrap(), json!(null), "falsy, as GitHub's ''");
+        assert_eq!(eval_warn("vars.LH_GATE", &c, &mut w).unwrap(), json!(""), "GitHub's value for an unset var");
         assert_eq!(w, ["var LH_GATE was empty"]);
+        for (e, want) in [("vars.NOPE == ''", true), ("vars.NOPE != ''", false), ("vars.NOPE == '1'", false), ("contains(vars.NOPE, 'a')", false), ("contains('abc', vars.NOPE)", true), ("startsWith(vars.NOPE, 'a')", false), ("startsWith('abc', vars.NOPE)", true)] {
+            assert_eq!(eval(e, &c).unwrap(), json!(want), "{e}");
+        }
         assert_eq!(eval("vars", &c).unwrap_err(), "vars", "never the whole map, as for secrets");
         assert_eq!(interpolate("x ${{ VARS }}", &c).unwrap_err(), "VARS");
     }

@@ -172,7 +172,7 @@ fn verify_changed_separates_preexisting_from_introduced_failures() {
     std::fs::write(dir.join("tests/build/test_flag.py"), "def test_flag():\n    assert True\n").unwrap();
     git(&["init", "-q"]);
     git(&["add", "."]);
-    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base"]);
 
     let pricing = dir.join("shop/pricing.py");
     let src = std::fs::read_to_string(&pricing).unwrap();
@@ -223,7 +223,7 @@ fn plugin_gate_runs_nothing_in_an_untrusted_repo() {
     let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
     git(&["init", "-q"]);
     git(&["add", "."]);
-    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base"]);
     let hook = |kind: &str| {
         use std::io::Write;
         let mut c = Command::new(env!("CARGO_BIN_EXE_lkc"))
@@ -263,7 +263,7 @@ fn verify_base_attributes_committed_changes_against_the_merge_base() {
     let dir = scratch("py-app");
     let root = dir.to_str().unwrap();
     let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
-    let commit = |msg: &str| git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", msg]);
+    let commit = |msg: &str| git(&["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.hooksPath=/dev/null", "commit", "-qam", msg]);
     // the base already has a failing test
     let t = dir.join("tests/test_cart.py");
     std::fs::write(&t, std::fs::read_to_string(&t).unwrap() + "\n\ndef test_broken_on_base():\n    assert 1 == 2\n").unwrap();
@@ -309,7 +309,7 @@ fn gate_blocks_source_changes_no_check_could_verify() {
     let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
     git(&["init", "-q"]);
     git(&["add", "."]);
-    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base"]);
     let git_hook = || {
         let o = Command::new(env!("CARGO_BIN_EXE_lkc")).args(["gate", "--hook", "git"]).current_dir(&dir).output().unwrap();
         (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned())
@@ -352,7 +352,7 @@ fn gate_blocks_a_changed_file_that_only_other_checks_ran_beside() {
     let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
     git(&["init", "-q"]);
     git(&["add", "."]);
-    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base"]);
     let git_hook = || {
         let o = Command::new(env!("CARGO_BIN_EXE_lkc")).args(["gate", "--hook", "git"]).current_dir(&dir).output().unwrap();
         (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned())
@@ -380,7 +380,7 @@ fn gate_refuses_a_symlinked_looka_dir() {
     let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
     git(&["init", "-q"]);
     git(&["add", "."]);
-    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base"]);
     let lib = dir.join("src/lib.rs");
     std::fs::write(&lib, std::fs::read_to_string(&lib).unwrap() + "\n// harmless\n").unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_lkc")).args(["gate", "--hook", "git"]).current_dir(&dir).output().unwrap();
@@ -407,7 +407,7 @@ fn gate_refuses_a_symlinked_file_in_looka() {
     let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
     git(&["init", "-q"]);
     git(&["add", "."]);
-    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base"]);
     let lib = dir.join("src/lib.rs");
     std::fs::write(&lib, std::fs::read_to_string(&lib).unwrap() + "\n// harmless\n").unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_lkc")).args(["gate", "--hook", "git"]).current_dir(&dir).output().unwrap();
@@ -430,7 +430,7 @@ fn gate_refusal_lets_a_looping_stop_hook_end() {
     let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
     git(&["init", "-q"]);
     git(&["add", "."]);
-    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base"]);
     let lib = dir.join("src/lib.rs");
     std::fs::write(&lib, std::fs::read_to_string(&lib).unwrap() + "\n// harmless\n").unwrap();
     let stop = |active: bool| {
@@ -460,7 +460,7 @@ fn verify_changed_ignores_prose_when_narrowing() {
     let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
     git(&["init", "-q"]);
     git(&["add", "."]);
-    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base"]);
     // agents update a changelog on nearly every task: that alone must not force the full suite
     std::fs::write(dir.join("CHANGELOG.md"), "- pricing tweak\n").unwrap();
     let pricing = dir.join("shop/pricing.py");
@@ -638,7 +638,7 @@ fn gate_blocks_claude_and_git_only_on_failures_the_session_introduced() {
     let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
     git(&["init", "-q"]);
     git(&["add", "."]);
-    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base"]);
     let hook = |kind: &str, input: Value| {
         use std::io::Write;
         let mut c = Command::new(env!("CARGO_BIN_EXE_lkc"))

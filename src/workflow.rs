@@ -239,7 +239,7 @@ fn cond(s: &str, cx: &Ctx, warn: &mut Vec<String>) -> Result<bool, String> {
 }
 
 /// `raw` (an `env:` map) on top of `base`; each value may use `${{ }}` over the env visible at its level, which is `base`.
-/// Missing secrets are noted in `warn`.
+/// Missing secrets and vars are noted in `warn`.
 fn env_of(raw: &Value, base: &Map<String, Value>, cx: &Ctx, warn: &mut Vec<String>) -> Result<Map<String, Value>, String> {
     let mut at = cx.clone();
     at.env = base.clone();
@@ -337,7 +337,8 @@ fn health(options: &str) -> Option<String> {
     }
 }
 
-/// Missing secrets in a service's `env` are noted in `warn`, the leg's env warnings, which every `Run` step carries.
+/// Missing secrets and vars in a service's `env` are noted in `warn`, the leg's env warnings, which every `Run` step
+/// carries.
 fn services(job: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Result<Vec<Service>, String> {
     job["services"]
         .as_object()
@@ -435,7 +436,7 @@ fn pinned(uses: &str, with: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Option<
 struct Scope<'a> {
     cx: &'a Ctx,
     env: &'a Map<String, Value>,
-    warn: &'a [String], // missing secrets in that env
+    warn: &'a [String], // missing secrets and vars in that env and in the job's `if:`
     shell: Option<&'a str>,
     wd: Option<&'a str>,
 }
@@ -899,7 +900,7 @@ mod tests {
     }
 
     fn sh(dir: &std::path::Path, args: &[&str]) {
-        let o = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+        let o = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]).args(args).output().unwrap();
         assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
     }
 
