@@ -231,10 +231,10 @@ fn get_ci<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {
     m.get(k).or_else(|| m.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v))
 }
 
-/// A context path. An unknown property of `env`, `matrix`, `secrets` or `github.event` is null, and an unset var is
-/// `''`, as on GitHub (a missing secret or var is also noted in `warn`). `github` and `runner` have fields with real
-/// values that lkc does not provide (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any
-/// other context (`steps`, `needs`, `inputs`, ...) is an error: all of these name the whole path.
+/// A context path. An unknown property of `env`, `matrix` or `github.event` is null, and a missing secret or var is
+/// `''`, as on GitHub (and noted in `warn`). `github` and `runner` have fields with real values that lkc does not
+/// provide (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any other context (`steps`,
+/// `needs`, `inputs`, ...) is an error: all of these name the whole path.
 fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
     let mut segs = p.split('.');
     let head = segs.next().unwrap_or("").to_ascii_lowercase();
@@ -261,9 +261,7 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
         if !warn.contains(&w) {
             warn.push(w);
         }
-        if what == "var" {
-            return Ok(Value::String(String::new())); // what GitHub gives for an unset var
-        }
+        return Ok(Value::String(String::new())); // what GitHub gives for a missing secret or var
     }
     for s in segs {
         cur = cur.and_then(Value::as_object).and_then(|m| get_ci(m, s));
@@ -444,7 +442,7 @@ mod tests {
         }
         assert_eq!(eval("github.event.repository.private", &c).unwrap(), json!(null));
         assert_eq!(eval("github.SHA", &c).unwrap(), json!(null), "a known field this ctx lacks is null");
-        for p in ["env.NOPE", "matrix.nope", "secrets.NOPE"] {
+        for p in ["env.NOPE", "matrix.nope"] {
             assert_eq!(eval(p, &c).unwrap(), json!(null), "{p}");
         }
     }
@@ -477,11 +475,16 @@ mod tests {
         assert_eq!(interpolate("x ${{ VARS }}", &c).unwrap_err(), "VARS");
     }
 
+    /// A missing secret is an empty string on GitHub, as an unset var is; lkc says so once.
     #[test]
-    fn missing_secrets_are_reported_once() {
+    fn missing_secrets_are_empty_and_reported_once() {
         let mut w = vec![];
         let s = interpolate_warn("${{ secrets.TOKEN }}|${{ secrets.NOPE }}|${{ secrets.NOPE }}|${{ matrix.nope }}", &ctx(), &mut w).unwrap();
         assert_eq!(s, "s3|||");
         assert_eq!(w, ["secret NOPE was empty"]);
+        let mut w = vec![];
+        assert_eq!(eval_warn("secrets.NOPE", &ctx(), &mut w).unwrap(), json!(""), "GitHub's value for a missing secret");
+        assert_eq!(w, ["secret NOPE was empty"]);
+        assert_eq!(eval("secrets.NOPE == ''", &ctx()).unwrap(), json!(true));
     }
 }

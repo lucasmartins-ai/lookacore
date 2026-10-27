@@ -254,15 +254,19 @@ pub fn checkout(top: &Path, sha: &str, dir: &Path) -> Result<(), String> {
 
 /// `git -C <at> <args>` that takes nothing from around it: no `GIT_*` env (lkc may run from a git hook, whose absolute
 /// `GIT_DIR` or `GIT_INDEX_FILE` would aim it at the source repo), none of the user's hooks, and no reflog, which would
-/// hold the user's name. `index` is its `GIT_INDEX_FILE`.
-fn git_at<S: AsRef<std::ffi::OsStr>>(at: &Path, index: Option<&std::ffi::OsStr>, args: &[S]) -> Result<(), String> {
+/// hold the user's name.
+fn git_cmd<S: AsRef<std::ffi::OsStr>>(at: &Path, args: &[S]) -> Command {
     let mut c = Command::new("git");
     c.args(["-c", "core.hooksPath=/dev/null", "-c", "core.logAllRefUpdates=false", "-C"]).arg(at).args(args);
     for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("GIT_")) {
         c.env_remove(k);
     }
-    c.envs(index.map(|i| ("GIT_INDEX_FILE", i)));
-    let o = c.output().map_err(|e| format!("git: {e}"))?;
+    c
+}
+
+/// `git_cmd`, run; `index` is its `GIT_INDEX_FILE`.
+fn git_at<S: AsRef<std::ffi::OsStr>>(at: &Path, index: Option<&std::ffi::OsStr>, args: &[S]) -> Result<(), String> {
+    let o = git_cmd(at, args).envs(index.map(|i| ("GIT_INDEX_FILE", i))).output().map_err(|e| format!("git: {e}"))?;
     let name = args.first().map_or(String::new(), |a| a.as_ref().to_string_lossy().into_owned());
     if o.status.success() { Ok(()) } else { Err(format!("git {name}: {}", why(&o.stderr))) }
 }
@@ -286,10 +290,22 @@ fn clone_one(top: &Path, sha: &str, dir: &Path) -> Result<(), String> {
     }
 }
 
+/// For a Docker leg, before `dir` is streamed: no `core.ignorecase` or `core.precomposeunicode`, which `git init` writes
+/// on a Mac and a Linux runner's checkout doesn't have (`ignorecase` would make `Foo` and `foo` one path). Done here, so
+/// an image without git gets the same config.
+fn linux_config(dir: &Path) -> Result<(), String> {
+    for key in ["core.ignorecase", "core.precomposeunicode"] {
+        let o = git_cmd(dir, &["config", "--unset", key]).output().map_err(|e| format!("git: {e}"))?;
+        if !matches!(o.status.code(), Some(0 | 5)) {
+            return Err(format!("git config --unset {key}: {}", why(&o.stderr))); // 5: it wasn't set, as on a Linux host
+        }
+    }
+    Ok(())
+}
+
 /// Run in the job container once the workspace is in: the index's stat data, which tar can't carry, refreshed where
-/// the files now are; and the settings `git init` writes on a Mac's case-insensitive filesystem, which a Linux
-/// runner's checkout doesn't have (`ignorecase` would make `Foo` and `foo` one path). An image without git needs neither.
-const IN_CONTAINER: &str = "command -v git >/dev/null || exit 0; git config --unset core.ignorecase; git config --unset core.precomposeunicode; git update-index -q --refresh";
+/// the files now are. An image without git has no use for it.
+const IN_CONTAINER: &str = "command -v git >/dev/null || exit 0; git update-index -q --refresh";
 
 /// `tar -c | docker exec -i <c> tar -x` from `dir` into `/work`: the files root's and without macOS metadata (`._*`
 /// files, xattrs), as on a runner.
@@ -312,14 +328,14 @@ fn stream(dir: &Path, c: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The commit checked out on this host in `dir`, then streamed into the container and `IN_CONTAINER` run there, as the
-/// image's user, whom tar extracted as and the steps run as (root in every mapped image); `dir` is removed whatever
-/// happens.
+/// The commit checked out on this host in `dir` with a Linux git config, then streamed into the container and
+/// `IN_CONTAINER` run there, as the image's user, whom tar extracted as and the steps run as (root in every mapped
+/// image); `dir` is removed whatever happens.
 fn workspace(top: &Path, sha: &str, c: &str, dir: &Path) -> Result<(), String> {
     // create, not create_all: a dir that is already there is not ours to remove
     std::fs::DirBuilder::new().mode(0o700).create(dir).map_err(|e| format!("workspace: {}: {e}", dir.display()))?;
     let fix = || docker(&["exec", "-w", "/work", c, "sh", "-c", IN_CONTAINER]).map(drop).map_err(|e| format!("workspace: {e}"));
-    let done = checkout(top, sha, dir).and_then(|_| stream(dir, c)).and_then(|_| fix());
+    let done = checkout(top, sha, dir).and_then(|_| linux_config(dir)).and_then(|_| stream(dir, c)).and_then(|_| fix());
     let _ = std::fs::remove_dir_all(dir);
     done
 }
@@ -545,6 +561,30 @@ mod tests {
         std::fs::create_dir(&ws2).unwrap();
         checkout(&src, &sha, &ws2).unwrap();
         assert_eq!(git(&ws2, &["remote"]), "", "no GitHub origin: none");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The `.git/config` a Docker leg streams has none of what `git init` writes on a Mac, so even an image without git
+    /// gets a Linux runner's config; a native leg's checkout keeps it, as a macOS runner has it.
+    #[test]
+    fn a_docker_workspace_gets_a_linux_git_config() {
+        let base = std::env::temp_dir().join(format!("lkc-linuxcfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (src, ws) = (base.join("src"), base.join("ws"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir(&ws).unwrap();
+        git(&src, &["init", "-q"]);
+        std::fs::write(src.join("a.txt"), "a\n").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-q", "-m", "a"]);
+        checkout(&src, &git(&src, &["rev-parse", "HEAD"]), &ws).unwrap();
+        let get = |k: &str| String::from_utf8(Command::new("git").arg("-C").arg(&ws).args(["config", "--get", k]).output().unwrap().stdout).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(get("core.precomposeunicode"), "true\n", "the native workspace keeps the host's");
+        }
+        linux_config(&ws).unwrap();
+        assert_eq!((get("core.ignorecase"), get("core.precomposeunicode")), (String::new(), String::new()));
+        linux_config(&ws).unwrap(); // neither set, as after `git init` on a Linux host
         let _ = std::fs::remove_dir_all(&base);
     }
 
