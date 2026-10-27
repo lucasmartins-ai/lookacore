@@ -72,7 +72,7 @@ fn run_id(name: &str) -> String {
 
 fn run(name: &str, steps: &[&str], env: &[(&str, &str)]) -> Step {
     let env = env.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-    Step { name: name.into(), line: 1, kind: StepKind::Run { script: steps.join("\n"), shell: "bash -e {0}".into(), wd: None, env }, continue_on_error: false, warnings: vec![] }
+    Step { name: name.into(), line: 1, kind: StepKind::Run { script: steps.join("\n"), shell: "bash -e {0}".into(), wd: None, env }, continue_on_error: false, warnings: vec![], setup: None }
 }
 
 fn statuses(r: &ci_run::LegResult) -> Vec<&str> {
@@ -479,5 +479,31 @@ fn export_ignore_does_not_thin_the_workspace() {
     if cfg!(target_os = "macos") {
         assert_eq!((code, status(1)), (0, (&json!("native"), &json!("passed"))), "{v}");
     }
+    done(&dir, &home);
+}
+
+/// On a native leg a setup action can't install anything: the host's toolchain must be the one it pins.
+#[test]
+fn setup_actions_check_the_host_toolchain_on_native_legs() {
+    if !native_only() {
+        return;
+    }
+    let node = Command::new("node").arg("--version").output().ok().filter(|o| o.status.success());
+    let Some(major) = node.map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches('v').split('.').next().unwrap_or("").to_string()) else {
+        println!("skipped: no node on this host");
+        return;
+    };
+    let wf = |v: &str| format!("on: pull_request\njobs:\n  mac:\n    runs-on: macos-latest\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: {v}\n      - run: node --version\n");
+    let (dir, home) = wf_repo("setup-old", &wf("1"));
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    let s = &v["legs"][0]["steps"];
+    // the steps after it would run on the wrong node: not run
+    assert_eq!((code, &s[0]["status"], &s[1]["status"]), (2, &json!("skipped"), &json!("not-run")), "{v}");
+    assert!(s[0]["reason"].as_str().is_some_and(|r| r.starts_with("host node ") && r.ends_with(" != 1")), "{v}");
+    done(&dir, &home);
+    let (dir, home) = wf_repo("setup-host", &wf(&major));
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    let s = &v["legs"][0]["steps"];
+    assert_eq!((code, &s[0]["status"], &s[1]["status"]), (0, &json!("passed"), &json!("passed")), "{v}");
     done(&dir, &home);
 }

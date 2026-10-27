@@ -30,6 +30,11 @@ pub struct Report {
 /// The host env a native step keeps. The rest of lkc's env (tokens among it) stays out, as on a fresh runner.
 const KEEP: [&str; 9] = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"];
 
+/// `c` with only the `KEEP` part of lkc's env, as every native step gets it.
+fn kept(c: &mut Command) -> &mut Command {
+    c.env_clear().envs(KEEP.iter().filter_map(|k| std::env::var_os(k).map(|v| (k, v))))
+}
+
 fn kill_group(pgid: u32) {
     // SAFETY: plain kill(2) on a process group this leg created and still leads (its leader is unreaped)
     unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
@@ -93,9 +98,8 @@ impl Host for TempDir {
         // ponytail: split on whitespace, so a template with a quoted argument (`pwsh -command ". '{0}'"`) breaks
         let mut argv = shell.split_whitespace().map(|a| a.replace("{0}", &file));
         let prog = argv.next().ok_or("empty shell")?;
-        let keep = KEEP.iter().filter_map(|k| std::env::var_os(k).map(|v| (k, v)));
         let mut cmd = Command::new(&prog);
-        cmd.args(argv).current_dir(wd).env_clear().envs(keep).envs(env).stdin(Stdio::null());
+        kept(&mut cmd).args(argv).current_dir(wd).envs(env).stdin(Stdio::null());
         cmd.stdout(log.try_clone().map_err(|e| format!("{out}: {e}"))?).stderr(log).process_group(self.leader.id() as i32);
         let mut child = cmd.spawn().map_err(|e| format!("{prog} in {wd}: {e}"))?;
         let (tx, rx) = mpsc::channel();
@@ -141,6 +145,50 @@ fn in_workspace(leg: &Leg, ws: &str) -> Leg {
     leg
 }
 
+/// `18`, `v18.2`, `3.11.x` as [18], [18, 2], [3, 11]; `None` for a range or a name (`>=1.21`, `lts/*`, `stable`).
+fn numeric(v: &str) -> Option<Vec<u64>> {
+    let v = v.trim().trim_start_matches('v');
+    let v = v.strip_suffix(".x").or_else(|| v.strip_suffix(".*")).unwrap_or(v);
+    v.split('.').map(|p| p.parse().ok()).collect()
+}
+
+/// Why this host can't stand in for a setup step that pins `tool` at `wanted`: its own toolchain differs (major or
+/// major.minor, as far as `wanted` goes), or one of the two versions can't be told. `None`: it can. A Rust toolchain
+/// action pinning a channel (`stable`) takes any host toolchain. `version` is the host's `--version` output.
+fn mismatch(tool: &str, wanted: Option<&str>, version: &str) -> Option<String> {
+    let want = wanted.and_then(numeric);
+    if tool == "rust" && wanted.is_some() && want.is_none() {
+        return None;
+    }
+    let found = regex::Regex::new(r"\d+(\.\d+)+").unwrap().find(version).map(|m| m.as_str());
+    match (want, found.and_then(numeric)) {
+        (Some(w), Some(f)) if f.starts_with(&w) => None,
+        (Some(_), Some(_)) => Some(format!("host {tool} {} != {}", found.unwrap_or(""), wanted.unwrap_or(""))),
+        _ => Some(format!("host {tool} version unknown")),
+    }
+}
+
+/// Each setup step that pins a toolchain this host lacks becomes `Skip`, with the reason. Returns how many steps to
+/// run: none after the first such, which would run on the wrong toolchain and fail through no fault of the change.
+fn check_toolchains(leg: &mut Leg, ws: &str) -> usize {
+    for (i, s) in leg.steps.iter_mut().enumerate() {
+        let (StepKind::Noop, Some((tool, wanted))) = (&s.kind, &s.setup) else { continue };
+        let argv: &[&str] = match tool.as_str() {
+            "node" => &["node", "--version"],
+            "python" => &["python3", "--version"],
+            "go" => &["go", "version"],
+            _ => &["rustc", "--version"],
+        };
+        let out = kept(&mut Command::new(argv[0])).args(&argv[1..]).current_dir(ws).stdin(Stdio::null()).output();
+        let version = out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned());
+        if let Some(why) = mismatch(tool, wanted.as_deref(), version.as_deref().unwrap_or("")) {
+            s.kind = StepKind::Skip(why);
+            return i + 1;
+        }
+    }
+    leg.steps.len()
+}
+
 /// Runs a planned `Native` leg on this host, in a temp dir the commit is checked out into (`ci_run::checkout`); any other
 /// leg comes back as planned. Same `idx` and `secrets` as `run_docker`, which it mirrors.
 pub fn run_native(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, secrets: &Map<String, Value>) -> LegResult {
@@ -165,8 +213,11 @@ pub fn run_native(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, s
         Ok(x) => x,
         Err(e) => return not_run(out, ci_run::mask(&e, &masks)),
     };
-    let mut out = out;
-    ci_steps::run(&host, &in_workspace(leg, &host.ws), &mut out, &sha, &logs, &key, &masks);
+    let mut leg = in_workspace(leg, &host.ws);
+    let runs = check_toolchains(&mut leg, &host.ws);
+    let mut out = ci_run::planned(&leg, &masks);
+    leg.steps.truncate(runs); // the rest stay not-run
+    ci_steps::run(&host, &leg, &mut out, &sha, &logs, &key, &masks);
     out
 }
 
@@ -333,6 +384,20 @@ mod tests {
     fn leg(at: &str, steps: &[(&str, Option<i32>, bool)]) -> LegResult {
         let steps = steps.iter().map(|&(status, exit_code, continue_on_error)| StepResult { name: "s".into(), line: 1, status: status.into(), exit_code, continue_on_error, reason: None, duration_ms: 0, log: None, warnings: vec![] }).collect();
         LegResult { workflow: "w".into(), job: "j".into(), job_line: 1, matrix: Map::new(), at: at.into(), image: None, reason: None, steps }
+    }
+
+    #[test]
+    fn host_toolchains_match_by_version_component() {
+        assert_eq!(mismatch("node", Some("22"), "v22.22.3\n"), None);
+        assert_eq!(mismatch("python", Some("3.12"), "Python 3.12.1"), None);
+        assert_eq!(mismatch("python", Some("3.1"), "Python 3.12.1").as_deref(), Some("host python 3.12.1 != 3.1"), "3.1 is not a prefix of 3.12");
+        assert_eq!(mismatch("go", Some("1.22.x"), "go version go1.22.3 darwin/arm64"), None);
+        assert_eq!(mismatch("node", Some("18"), "v22.1.0").as_deref(), Some("host node 22.1.0 != 18"));
+        assert_eq!(mismatch("node", Some("lts/*"), "v22.1.0").as_deref(), Some("host node version unknown"));
+        assert_eq!(mismatch("node", None, "v22.1.0").as_deref(), Some("host node version unknown"), "a version lkc can't read");
+        assert_eq!(mismatch("node", Some("22"), "").as_deref(), Some("host node version unknown"), "no node on the host");
+        assert_eq!(mismatch("rust", Some("stable"), ""), None, "a channel: any host toolchain");
+        assert_eq!(mismatch("rust", Some("1.80"), "rustc 1.97.1 (8bab26f4f 2026-07-14)").as_deref(), Some("host rust 1.97.1 != 1.80"));
     }
 
     #[test]

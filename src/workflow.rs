@@ -36,6 +36,9 @@ pub struct Step {
     /// `secret X was empty` for each `secrets.X` the leg's secrets lack, in what this step runs (script, `working-directory`,
     /// or its env, which includes the workflow's and job's). Only `Run` steps have any; the empty substitution is kept.
     pub warnings: Vec<String>,
+    /// The toolchain a setup action pins, `(tool, version)`: node, python, go or rust, the version `None` when it is
+    /// given in a way lkc can't read. A Docker leg has it as its image; a native leg checks the host against it.
+    pub setup: Option<(String, Option<String>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -403,6 +406,27 @@ fn toolchain(uses: &str, with: &Value, cx: &Ctx) -> Option<Option<String>> {
     Some(version.and_then(|v| image_for(repo, &v)))
 }
 
+/// `Step::setup` of a `uses:` step: `None` for any other action, and for a setup action given no version (it uses what
+/// is on PATH). The version is `None` when lkc can't read it: an expression it can't evaluate, a `*-version-file`.
+fn pinned(uses: &str, with: &Value, cx: &Ctx) -> Option<(String, Option<String>)> {
+    let (name, git_ref) = uses.split_once('@').unwrap_or((uses, ""));
+    let name = name.to_ascii_lowercase();
+    let (tool, key) = match name.as_str() {
+        "actions/setup-node" => ("node", "node-version"),
+        "actions/setup-python" => ("python", "python-version"),
+        "actions/setup-go" => ("go", "go-version"),
+        "dtolnay/rust-toolchain" | "actions-rs/toolchain" => ("rust", "toolchain"),
+        _ => return None,
+    };
+    let version = match (&with[key], &with[format!("{key}-file").as_str()]) {
+        (Value::String(v), _) => expr::interpolate(v, cx).ok(),
+        (Value::Null, Value::Null) if name == "dtolnay/rust-toolchain" => Some(git_ref.to_string()), // `@stable`, `@1.80`
+        (Value::Null, Value::Null) => return None,
+        _ => None,
+    };
+    Some((tool.into(), version))
+}
+
 /// What a step sees besides itself: the env of the workflow and job, and their `defaults.run`.
 struct Scope<'a> {
     cx: &'a Ctx,
@@ -412,8 +436,8 @@ struct Scope<'a> {
     wd: Option<&'a str>,
 }
 
-/// `Err` is the reason to report; `tools` collects the images the step's setup action implies.
-fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, warn: &mut Vec<String>) -> Result<StepKind, String> {
+/// `Err` is the reason to report; `tools` collects the images the step's setup action implies, `setup` its `Step::setup`.
+fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, warn: &mut Vec<String>, setup: &mut Option<(String, Option<String>)>) -> Result<StepKind, String> {
     if let Some(c) = s["if"].as_str() {
         match cond(c, cx) {
             Ok(true) => {}
@@ -423,6 +447,7 @@ fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, w
     }
     if let Some(u) = s["uses"].as_str() {
         tools.extend(toolchain(u, &s["with"], cx));
+        *setup = pinned(u, &s["with"], cx);
         return if is_noop(u) { Ok(StepKind::Noop) } else { Err(format!("unsupported-uses: {u}")) };
     }
     let Some(run) = s["run"].as_str() else { return Err("unsupported-step: neither run nor uses".into()) };
@@ -449,11 +474,12 @@ fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<Str
         .unwrap_or_else(|| format!("step {}", i + 1));
     let continue_on_error = s["continue-on-error"].as_str().is_some_and(|c| shown(c) == "true");
     let mut warnings = sc.warn.to_vec();
-    let kind = step_kind(s, sc, &cx, tools, &mut warnings).unwrap_or_else(StepKind::Skip);
+    let mut setup = None;
+    let kind = step_kind(s, sc, &cx, tools, &mut warnings, &mut setup).unwrap_or_else(StepKind::Skip);
     if !matches!(kind, StepKind::Run { .. }) {
         warnings.clear(); // nothing runs
     }
-    Step { name, line, kind, continue_on_error, warnings }
+    Step { name, line, kind, continue_on_error, warnings, setup }
 }
 
 struct Planner<'a> {
