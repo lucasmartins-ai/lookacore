@@ -388,7 +388,7 @@ fn setup(top: &Path, sha: &str, leg: &Leg, out: &mut LegResult, c: &str, labels:
         run.args(["-v", v]);
     }
     output(run.args([img.as_str(), "sleep", "infinity"]))?;
-    docker(&["exec", c, "mkdir", "-p", "/tmp/gh"])?;
+    docker(&["exec", c, "mkdir", "-p", "/tmp/gh", "/tmp/runner"])?;
     workspace(top, sha, c, &std::env::temp_dir().join(format!("{c}.work")))?;
     services(leg, c, labels, tmp)
 }
@@ -431,8 +431,8 @@ struct Container<'a> {
 }
 
 impl Host for Container<'_> {
-    fn runner(&self) -> [&str; 4] {
-        ["/work", "Linux", "ARM64", "/tmp/gh"]
+    fn runner(&self) -> [&str; 5] {
+        ["/work", "Linux", "ARM64", "/tmp/gh", "/tmp/runner"]
     }
 
     fn exec(&self, n: usize, script: &str, shell: &str, wd: &str, env: &BTreeMap<String, String>) -> Result<(Option<i32>, Vec<u8>, bool), String> {

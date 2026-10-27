@@ -89,14 +89,16 @@ fn sweep_tmp() {
     }
 }
 
-/// A leg's temp dir: `work/` the workspace, `gh/` the step scripts, their output and the `$GITHUB_*` files. Every step
-/// joins the process group of `leader`, an idle `cat` this leg owns, so what a step leaves running (`npm start &`) lives
-/// on into the next steps, as on a runner, and is killed with the group when the leg ends. Dropping it removes the dir.
+/// A leg's temp dir: `work/` the workspace, `gh/` the step scripts, their output and the `$GITHUB_*` files, `temp/` the
+/// `$RUNNER_TEMP`. Every step joins the process group of `leader`, an idle `cat` this leg owns, so what a step leaves
+/// running (`npm start &`) lives on into the next steps, as on a runner, and is killed with the group when the leg ends.
+/// Dropping it removes the dir.
 // ponytail: a step that calls setsid escapes the group; GitHub's runner kills by process tree, add that if it bites
 struct TempDir {
     dir: PathBuf,
     ws: String,
     gh: String,
+    temp: String,
     arch: &'static str,
     deadline: Instant,
     leader: Child,
@@ -118,8 +120,8 @@ impl TempDir {
         let _ = LEADERS.iter().any(|l| l.compare_exchange(0, pgid, Ordering::SeqCst, Ordering::SeqCst).is_ok());
         let path = |d: &str| dir.join(d).display().to_string();
         let arch = if std::env::consts::ARCH == "x86_64" { "X64" } else { "ARM64" };
-        let t = TempDir { ws: path("work"), gh: path("gh"), dir, arch, deadline, leader };
-        for d in [&t.ws, &t.gh] {
+        let t = TempDir { ws: path("work"), gh: path("gh"), temp: path("temp"), dir, arch, deadline, leader };
+        for d in [&t.ws, &t.gh, &t.temp] {
             std::fs::create_dir(d).map_err(|e| format!("{d}: {e}"))?;
         }
         Ok(t)
@@ -139,8 +141,8 @@ impl Drop for TempDir {
 }
 
 impl Host for TempDir {
-    fn runner(&self) -> [&str; 4] {
-        [&self.ws, "macOS", self.arch, &self.gh]
+    fn runner(&self) -> [&str; 5] {
+        [&self.ws, "macOS", self.arch, &self.gh, &self.temp]
     }
 
     /// The script goes to a 0600 file and the shell's command line is GitHub's with `{0}` that file, so the script,

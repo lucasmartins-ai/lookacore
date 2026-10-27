@@ -73,6 +73,9 @@ pub struct Leg {
     pub timeout_min: u64,
     /// names of the jobs this one needs, as written; every leg comes after all legs of those jobs
     pub needs: Vec<String>,
+    /// the `github` context it was planned in, where a step's `GITHUB_REPOSITORY`, `GITHUB_HEAD_REF` and
+    /// `GITHUB_BASE_REF` come from
+    pub github: Map<String, Value>,
 }
 
 impl Leg {
@@ -92,6 +95,7 @@ impl Leg {
             steps: vec![],
             timeout_min: 15,
             needs: vec![],
+            github: Map::new(),
         }
     }
 
@@ -511,6 +515,7 @@ impl Planner<'_> {
             return vec![base.not_run("unsupported-yaml")];
         }
         base.needs = needs_of(job);
+        base.github = self.ctx.github.clone();
         base.timeout_min = job["timeout-minutes"].as_str().and_then(|t| t.trim().parse().ok()).unwrap_or(15);
         base.runs_on = job["runs-on"].as_str().unwrap_or("").to_string();
         let mut warn = vec![]; // what the job's `if:` read empty, carried by its run steps

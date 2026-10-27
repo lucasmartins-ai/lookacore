@@ -560,6 +560,17 @@ fn a_run_leaves_git_status_clean() {
     done(&dir, &home);
 }
 
+/// A runner's env beyond the basics: `$GITHUB_STEP_SUMMARY` and `$GITHUB_STATE` files a step can append to (unquoted,
+/// as workflows do), a `$RUNNER_TEMP` dir of its own, and the PR's repository and refs.
+#[test]
+fn steps_get_the_runner_files_temp_dir_and_refs() {
+    let check = "          echo '## done' >> $GITHUB_STEP_SUMMARY\n          echo k=v >> $GITHUB_STATE\n          test -d \"$RUNNER_TEMP\" && echo x > $RUNNER_TEMP/x && test -f \"$RUNNER_TEMP/x\"\n          test \"$GITHUB_REPOSITORY\" = acme/runnerenv\n          test -n \"$GITHUB_HEAD_REF\" && test \"$GITHUB_HEAD_REF\" = \"${{ github.head_ref }}\"\n          test \"$GITHUB_BASE_REF\" = main\n";
+    let Some(wf) = local_jobs(check, "") else { return };
+    let (dir, home) = wf_repo("runnerenv", &wf);
+    all_pass(&dir, &home, "HEAD", &[]);
+    done(&dir, &home);
+}
+
 /// What a run must leave as it was in the source repo: HEAD, refs, objects, local config, the shallow file, the index.
 fn repo_state(dir: &Path) -> (String, Vec<u8>) {
     let out = |args: &[&str]| String::from_utf8_lossy(&Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().stdout).into_owned();

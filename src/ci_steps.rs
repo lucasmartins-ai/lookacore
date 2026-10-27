@@ -13,8 +13,9 @@ use std::time::Instant;
 
 /// Where a leg's steps run.
 pub trait Host {
-    /// `GITHUB_WORKSPACE`, `RUNNER_OS`, `RUNNER_ARCH`, and the dir that holds the step scripts and `$GITHUB_*` files.
-    fn runner(&self) -> [&str; 4];
+    /// `GITHUB_WORKSPACE`, `RUNNER_OS`, `RUNNER_ARCH`, the dir that holds the step scripts and `$GITHUB_*` files, and
+    /// `RUNNER_TEMP`, a dir of the leg's own.
+    fn runner(&self) -> [&str; 5];
     /// Runs `script` as step `n` in `wd`, by `shell`, GitHub's command line with `{0}` for the script's file, until the
     /// leg's deadline. (exit code, stdout and stderr together, timed out)
     fn exec(&self, n: usize, script: &str, shell: &str, wd: &str, env: &BTreeMap<String, String>) -> Result<(Option<i32>, Vec<u8>, bool), String>;
@@ -71,16 +72,19 @@ impl Carried {
     /// overrides the job's env; `$GITHUB_PATH` entries go in front of PATH, the latest first.
     // ponytail: the planner merges step env into job env, so a step's own `env:` loses to `$GITHUB_ENV` here; split
     // `StepKind::Run.env` by level if that matters
-    fn env_for(&self, host: &dyn Host, sha: &str, n: usize, own: &Map<String, Value>) -> BTreeMap<String, String> {
-        let [ws, os, arch, gh] = host.runner();
-        let defaults = [("CI", "true"), ("GITHUB_ACTIONS", "true"), ("GITHUB_WORKSPACE", ws), ("GITHUB_SHA", sha), ("GITHUB_REF", "refs/pull/0/merge"), ("GITHUB_EVENT_NAME", "pull_request"), ("RUNNER_OS", os), ("RUNNER_ARCH", arch)];
+    fn env_for(&self, host: &dyn Host, leg: &Leg, sha: &str, n: usize, own: &Map<String, Value>) -> BTreeMap<String, String> {
+        let [ws, os, arch, gh, temp] = host.runner();
+        let github = |k: &str| leg.github.get(k).map(expr::text).unwrap_or_default();
+        let (repo, head, base) = (github("repository"), github("head_ref"), github("base_ref"));
+        let defaults = [("CI", "true"), ("GITHUB_ACTIONS", "true"), ("GITHUB_WORKSPACE", ws), ("GITHUB_SHA", sha), ("GITHUB_REF", "refs/pull/0/merge"), ("GITHUB_EVENT_NAME", "pull_request"), ("GITHUB_REPOSITORY", &repo), ("GITHUB_HEAD_REF", &head), ("GITHUB_BASE_REF", &base), ("RUNNER_OS", os), ("RUNNER_ARCH", arch), ("RUNNER_TEMP", temp)];
         let mut e: BTreeMap<String, String> = defaults.map(|(k, v)| (k.to_string(), v.to_string())).into();
         e.extend(own.iter().map(|(k, v)| (k.clone(), expr::text(v))));
         e.extend(self.env.clone());
         if !self.path.is_empty() {
             e.insert("PATH".into(), self.path.iter().rev().chain([&self.base_path]).cloned().collect::<Vec<_>>().join(":"));
         }
-        for (k, f) in [("GITHUB_ENV", "env"), ("GITHUB_PATH", "path"), ("GITHUB_OUTPUT", "output")] {
+        // nothing reads `$GITHUB_STEP_SUMMARY` or `$GITHUB_STATE` back: a step only needs somewhere to write them
+        for (k, f) in [("GITHUB_ENV", "env"), ("GITHUB_PATH", "path"), ("GITHUB_OUTPUT", "output"), ("GITHUB_STEP_SUMMARY", "summary"), ("GITHUB_STATE", "state")] {
             e.insert(k.into(), format!("{gh}/{f}{n}"));
         }
         e
@@ -117,7 +121,7 @@ pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Pa
         };
         let (n, t) = (i + 1, Instant::now());
         let wd = Path::new(host.runner()[0]).join(wd.as_deref().unwrap_or("")).display().to_string();
-        let ran = host.exec(n, script, shell, &wd, &carried.env_for(host, sha, n, env));
+        let ran = host.exec(n, script, shell, &wd, &carried.env_for(host, leg, sha, n, env));
         r.duration_ms = t.elapsed().as_millis() as u64;
         let mut timed_out = false;
         let ok = match ran {
