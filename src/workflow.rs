@@ -307,14 +307,18 @@ fn cond(s: &str, cx: &Ctx, warn: &mut Vec<String>, actions: &[&str]) -> Result<b
     }
 }
 
-/// `raw` (an `env:` map) on top of `base`; each value may use `${{ }}` over the env visible at its level, which is `base`.
-/// Missing secrets and vars are noted in `warn`.
-fn env_of(raw: &Value, base: &Map<String, Value>, cx: &Ctx, warn: &mut Vec<String>) -> Result<Map<String, Value>, String> {
-    let mut at = cx.clone();
-    at.env = base.clone();
-    let mut out = base.clone();
+/// `cx` with `raw` (an `env:` map) on top of its env; each value may use `${{ }}` over the env visible at its level,
+/// which is `cx`'s. A value that rests on what lkc doesn't know (a missing secret, ...) says why in `unknown_env`, so an
+/// `if:` that reads it is unknown too. Missing secrets and vars are noted in `warn`.
+fn env_of(raw: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Result<Ctx, String> {
+    let mut out = cx.clone();
     for (k, v) in raw.as_object().into_iter().flatten() {
-        out.insert(k.clone(), Value::String(ex(expr::interpolate_warn(&expr::text(v), &at, warn))?));
+        let mut why = vec![];
+        out.env.insert(k.clone(), Value::String(ex(expr::interpolate_known(&expr::text(v), cx, warn, &mut why))?));
+        match why.is_empty() {
+            true => out.unknown_env.remove(k),
+            false => out.unknown_env.insert(k.clone(), why),
+        };
     }
     Ok(out)
 }
@@ -417,7 +421,7 @@ fn services(job: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Result<Vec<Service
             Ok(Service {
                 name: name.clone(),
                 image: ex(expr::interpolate(&expr::text(&s["image"]), cx))?,
-                env: env_of(&s["env"], &Map::new(), cx, warn)?,
+                env: env_of(&s["env"], cx, warn)?.env,
                 health: health(&expr::text(&s["options"])),
             })
         })
@@ -501,10 +505,9 @@ fn pinned(uses: &str, with: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Option<
     Some((tool.into(), version))
 }
 
-/// What a step sees besides itself: the env of the workflow and job, and their `defaults.run`.
+/// What a step sees besides itself: the env of the workflow and job (in `cx`), and their `defaults.run`.
 struct Scope<'a> {
     cx: &'a Ctx,
-    env: &'a Map<String, Value>,
     warn: &'a [String], // missing secrets and vars in that env and in the job's `if:`
     shell: Option<&'a str>,
     wd: Option<&'a str>,
@@ -522,9 +525,8 @@ fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, w
         return if is_noop(u) { Ok(StepKind::Noop) } else { Err(format!("unsupported-uses: {u}")) };
     }
     let Some(run) = s["run"].as_str() else { return Err("unsupported-step: neither run nor uses".into()) };
-    let env = env_of(&s["env"], sc.env, cx, warn)?;
-    let mut cx = cx.clone();
-    cx.env = env.clone();
+    let cx = env_of(&s["env"], cx, warn)?;
+    let env = cx.env.clone();
     let script = ex(expr::interpolate_warn(run, &cx, warn))?;
     let wd = match s["working-directory"].as_str().or(sc.wd) {
         Some(w) => Some(ex(expr::interpolate_warn(w, &cx, warn))?),
@@ -534,9 +536,8 @@ fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, w
 }
 
 fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<String>>) -> Step {
-    let mut cx = sc.cx.clone();
-    cx.env = sc.env.clone();
-    let shown = |t: &str| expr::interpolate(t, &cx).unwrap_or_else(|_| t.to_string());
+    let cx = sc.cx;
+    let shown = |t: &str| expr::interpolate(t, cx).unwrap_or_else(|_| t.to_string());
     let name = s["name"]
         .as_str()
         .map(shown)
@@ -545,7 +546,7 @@ fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<Str
         .unwrap_or_else(|| format!("step {}", i + 1));
     let continue_on_error = s["continue-on-error"].as_str().is_some_and(|c| shown(c) == "true");
     let (mut own, mut setup) = (vec![], None);
-    let kind = step_kind(s, sc, &cx, tools, &mut own, &mut setup).unwrap_or_else(StepKind::Skip);
+    let kind = step_kind(s, sc, cx, tools, &mut own, &mut setup).unwrap_or_else(StepKind::Skip);
     // a step that runs nothing uses no env, but keeps the secrets and vars that made it what it is (its `if:`, `with:`)
     let runs = matches!(kind, StepKind::Run { .. });
     let mut warnings = if runs { sc.warn.to_vec() } else { vec![] };
@@ -644,12 +645,11 @@ impl Planner<'_> {
     /// is what the job's `if:` read empty.
     fn plan_steps(&self, leg: &mut Leg, job: &Value, idx: Option<usize>, cx: &Ctx, warn: &[String]) -> Result<(), String> {
         let mut env_warn = warn.to_vec();
-        let wf_env = env_of(&self.wf["env"], &Map::new(), cx, &mut env_warn)?;
-        let env = env_of(&job["env"], &wf_env, cx, &mut env_warn)?;
+        let env = env_of(&job["env"], &env_of(&self.wf["env"], cx, &mut env_warn)?, &mut env_warn)?;
         let docker = leg.at == Where::Docker;
         let services = services(job, cx, &mut env_warn)?; // on a native leg, only for run_native to refuse it
         let dflt = |k: &str| job["defaults"]["run"][k].as_str().or_else(|| self.wf["defaults"]["run"][k].as_str());
-        let sc = Scope { cx, env: &env, warn: &env_warn, shell: dflt("shell"), wd: dflt("working-directory"), actions: &self.actions };
+        let sc = Scope { cx: &env, warn: &env_warn, shell: dflt("shell"), wd: dflt("working-directory"), actions: &self.actions };
         let lines = idx.map(|i| steps_at(&self.ls, i)).unwrap_or_default();
         let (mut tools, job_line) = (vec![], leg.job_line);
         let steps = job["steps"].as_array().into_iter().flatten().enumerate().map(|(i, s)| step(s, i, lines.get(i).copied().unwrap_or(job_line), &sc, &mut tools)).collect();
@@ -1092,6 +1092,27 @@ mod tests {
         assert_eq!((&s[1].kind, &s[1].warnings), (&StepKind::Noop, &vec!["var LH_GATE was empty".to_string()]));
         assert_eq!((&s[2].kind, s[2].warnings.len()), (&StepKind::Noop, 0));
         assert_eq!(s[3].kind, StepKind::Noop, "false before it reads the secret: false for sure");
+    }
+
+    /// GitHub's pattern for a secret in an `if:`: `env: HAS_TOKEN: ${{ secrets.TOKEN != '' }}`, then `if: env.HAS_TOKEN
+    /// == 'true'`. A value that read a missing secret (at workflow, job or step level) carries that into any `if:` that
+    /// reads it, which is unknown whether it comes out true or false; one set over it without a secret is known again.
+    #[test]
+    fn a_missing_secret_routed_through_env_leaves_an_if_unknown() {
+        let src = "on: pull_request\nenv:\n  WF_TOKEN: ${{ secrets.WF }}\n  OVER: ${{ secrets.WF }}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      HAS_TOKEN: ${{ secrets.DEPLOY_TOKEN != '' }}\n      COPY: x${{ env.WF_TOKEN }}\n      OVER: plain\n    steps:\n      - name: deploy\n        if: env.HAS_TOKEN == 'true'\n        run: exit 1\n      - name: no deploy\n        if: env.HAS_TOKEN != 'true'\n        run: echo none\n      - if: env.wf_token != '' || env.COPY == 'x'\n        run: echo wf\n      - if: env.OVER == 'plain'\n        run: echo over\n";
+        let kinds = |secrets: &[(&str, &str)]| {
+            let mut cx = pr_ctx("abc123", "acme/app", "feature", "main", "", Map::new());
+            cx.secrets = secrets.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+            legs(".github/workflows/ci.yml", src, &[], &cx).remove(0).steps.into_iter().map(|s| match s.kind {
+                StepKind::Run { .. } => "run".to_string(),
+                StepKind::Noop => "noop".to_string(),
+                StepKind::Skip(r) => r,
+            }).collect::<Vec<_>>()
+        };
+        let unknown = |s: &str| format!("if: unknown locally (secret {s} missing)");
+        assert_eq!(kinds(&[]), [unknown("DEPLOY_TOKEN"), unknown("DEPLOY_TOKEN"), unknown("WF"), "run".into()]);
+        assert_eq!(kinds(&[("DEPLOY_TOKEN", ""), ("WF", "")]), ["noop", "run", "run", "run"], "empty on GitHub too");
+        assert_eq!(kinds(&[("DEPLOY_TOKEN", "t"), ("WF", "w")]), ["run", "noop", "run", "run"]);
     }
 
     #[test]

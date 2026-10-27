@@ -490,6 +490,28 @@ fn a_job_github_may_run_is_never_dropped() {
     done(&dir, &home);
 }
 
+/// GitHub's documented pattern, `env: HAS_TOKEN: ${{ secrets.TOKEN != '' }}` then `if: env.HAS_TOKEN == 'true'`, with
+/// the secret missing here: the step is skipped, unknown, so the run is not verified (2), never a pass with `exit 1`
+/// behind it. With `TOKEN=` (empty on GitHub too) it is off for sure (0); with a value it runs and fails (1).
+#[test]
+fn a_secret_routed_through_env_into_an_if_is_never_a_silent_pass() {
+    if !docker_up() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      HAS_TOKEN: ${{ secrets.TOKEN != '' }}\n    steps:\n      - run: echo build\n      - name: deploy\n        if: env.HAS_TOKEN == 'true'\n        run: exit 1\n";
+    let (dir, home) = wf_repo("envsecret", wf);
+    let deploy = |v: &Value| (v["legs"][0]["steps"][1]["status"].clone(), v["legs"][0]["steps"][1]["reason"].clone());
+    let (code, v) = ci_json(&dir, &home, &[]);
+    assert_eq!((code, deploy(&v)), (2, (json!("skipped"), json!("if: unknown locally (secret TOKEN missing)"))), "{v}");
+    secrets_file(&home, "envsecret", "TOKEN=\n", 0o600);
+    let (code, v) = ci_json(&dir, &home, &[]);
+    assert_eq!((code, deploy(&v).0), (0, json!("passed")), "{v}");
+    secrets_file(&home, "envsecret", "TOKEN=t\n", 0o600);
+    let (code, v) = ci_json(&dir, &home, &[]);
+    assert_eq!((code, deploy(&v).0), (1, json!("failed")), "{v}");
+    done(&dir, &home);
+}
+
 /// The PR's author is gh's login on this host (`hosts.yml`'s `user:`), so a bot gate is decided; without one it is
 /// unknown. Nothing runs here: the bot job is dropped or not run, the other leg is GitHub's.
 #[test]

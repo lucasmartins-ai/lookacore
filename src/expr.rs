@@ -3,6 +3,7 @@
 //! names the unsupported part, so the caller can leave that job or step out and say why.
 
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default)]
 pub struct Ctx {
@@ -12,6 +13,8 @@ pub struct Ctx {
     pub runner: Map<String, Value>,
     pub secrets: Map<String, Value>,
     pub vars: Map<String, Value>,
+    /// why an `env` value rests on what lkc doesn't know (`secret X missing`, ...): an `if:` that reads it is unknown too
+    pub unknown_env: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -238,7 +241,8 @@ const EVENT_KEYS: [&str; 10] = ["action", "number", "pull_request", "repository"
 /// A context path, and whether its value rests on what lkc doesn't know (noted in `unknown`). An unknown property of
 /// `env`, `matrix` or `github.event` is null, and a missing secret or var is `''`, as on GitHub (and noted in `warn`).
 /// Unknown are: a missing secret, a `github` field lkc lacks, a null under a `github.event` key a pull_request payload
-/// has (any other key is null on GitHub too). `github` and `runner` have fields with real values that lkc does not
+/// has (any other key is null on GitHub too), an `env` value that read one of these. `github` and `runner` have fields
+/// with real values that lkc does not
 /// provide (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any other context (`steps`,
 /// `needs`, `inputs`, ...) is an error: all of these name the whole path.
 fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<(Value, bool), String> {
@@ -282,6 +286,12 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
     let lacks = match head.as_str() {
         "github" if first.eq_ignore_ascii_case("event") => v.is_null() && key.is_some_and(|k| EVENT_KEYS.iter().any(|e| e.eq_ignore_ascii_case(k))),
         "github" => v.is_null(),
+        "env" => {
+            let why = ctx.unknown_env.iter().find(|(k, _)| k.eq_ignore_ascii_case(first)).map(|(_, why)| why.clone());
+            let lacks = why.is_some();
+            why.into_iter().flatten().for_each(|w| note(unknown, w));
+            return Ok((v, lacks));
+        }
         _ => false,
     };
     if lacks {
@@ -407,10 +417,16 @@ pub fn interpolate(s: &str, ctx: &Ctx) -> Result<String, String> {
 /// `interpolate`, noting each missing secret or var (substituted as empty) once in `warn` as `secret X was empty` or
 /// `var X was empty`.
 pub fn interpolate_warn(s: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<String, String> {
+    interpolate_known(s, ctx, warn, &mut vec![])
+}
+
+/// `interpolate_warn`, noting as well in `unknown` what the text rests on that GitHub may have otherwise, as
+/// `eval_known` does.
+pub fn interpolate_known(s: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<String, String> {
     let (mut out, mut rest) = (String::new(), s);
     while let Some((pre, e, post)) = split_expr(rest)? {
         out += pre;
-        out += &text(&eval_warn(e, ctx, warn)?);
+        out += &text(&eval_known(e, ctx, warn, unknown)?);
         rest = post;
     }
     Ok(out + rest)
