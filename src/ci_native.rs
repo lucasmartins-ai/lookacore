@@ -400,13 +400,13 @@ fn legs(root: &Path, rev: &str, report: &mut Report) -> Result<Vec<LegResult>, S
     Ok(schedule(root, &sha, &legs, &secrets))
 }
 
-/// 1 when a step failed (other than 127, command not found) and its leg did not continue; else 2
+/// 1 when a step failed (other than 127, command not found) and its leg did not continue, or a step timed out; else 2
 /// (not verified) when nothing ran, a leg or step is not-run or skipped, or a step's command was not found; else 0. A
 /// step not run after a failure with an exit code (not 127) is one GitHub skips too: it counts for nothing. Legs left
 /// to GitHub count for nothing either way.
 fn verdict(r: &Report) -> i32 {
     let steps = || r.legs.iter().flat_map(|l| &l.steps);
-    let hard: Vec<_> = steps().filter(|s| s.status == "failed" && !s.continue_on_error).collect();
+    let hard: Vec<_> = steps().filter(|s| s.status == "failed" && (!s.continue_on_error || s.reason.as_deref() == Some("timeout"))).collect();
     let unverified = |l: &LegResult| l.steps.iter().enumerate().any(|(i, s)| s.status == "skipped" || (s.status == "not-run" && !ci_steps::after_failure(&l.steps[..i])));
     if r.error.is_some() {
         2
@@ -533,4 +533,11 @@ mod tests {
         assert_eq!(v(vec![leg("native", &[("passed", Some(0), false), ("not-run", None, false)])]), 2, "not run with no failure before it");
     }
 
+    /// GitHub fails the job when `timeout-minutes` runs out, whatever the step's own continue-on-error says.
+    #[test]
+    fn a_timeout_fails_even_under_continue_on_error() {
+        let mut l = leg("native", &[("failed", None, true), ("not-run", None, true)]);
+        l.steps[0].reason = Some("timeout".into());
+        assert_eq!(verdict(&Report { rev: "x".into(), duration_ms: 0, legs: vec![l], error: None }), 1);
+    }
 }
