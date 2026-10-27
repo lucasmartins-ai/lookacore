@@ -58,13 +58,12 @@ pub fn where_str(w: Where) -> &'static str {
     }
 }
 
-/// `<workflow file stem>-<leg id>`, safe as a path component and in a container name (`Leg.id` is unique only within
-/// one workflow and comes from repo-controlled matrix values): anything outside `[A-Za-z0-9._-]` becomes `_`, and a
-/// key that is empty, `.` or `..` becomes `leg<idx>`.
+/// `<workflow file stem>-<leg id>-<idx>`, safe as a path component and in a container name: anything outside
+/// `[A-Za-z0-9._-]` becomes `_`. `idx`, the leg's index in the plan, keeps it unique: `ci.yml` and `ci.yaml` share a
+/// stem, and repo-controlled matrix values can sanitise alike.
 pub fn leg_key(workflow: &str, id: &str, idx: usize) -> String {
     let stem = Path::new(workflow).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let key: String = format!("{stem}-{id}").chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
-    if matches!(key.as_str(), "" | "." | "..") { format!("leg{idx}") } else { key }
+    format!("{stem}-{id}-{idx}").chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect()
 }
 
 /// Every non-empty secret value and each line of a multiline one, longest first, as GitHub registers them for masking.
@@ -494,7 +493,7 @@ impl Host for Container<'_> {
 }
 
 /// Runs a planned `Docker` leg; any other leg comes back as planned, with nothing run. `idx` is the leg's index in the
-/// plan (its key's fallback) and every non-empty value in `secrets` is masked as `***` in logs and in the result.
+/// plan (in its key) and every non-empty value in `secrets` is masked as `***` in logs and in the result.
 pub fn run_docker(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, secrets: &Map<String, Value>) -> LegResult {
     let deadline = Instant::now() + Duration::from_secs(leg.timeout_min.min(360) * 60); // GitHub's own cap: 6 h
     sweep(run_id);
@@ -562,9 +561,12 @@ mod tests {
 
     #[test]
     fn leg_keys_are_plain_path_components() {
-        assert_eq!(leg_key(".github/workflows/ci.yml", "test-ubuntu-latest-22", 0), "ci-test-ubuntu-latest-22");
-        assert_eq!(leg_key(".github/workflows/ci.yml", "t-../../x y", 3), "ci-t-.._.._x_y");
-        assert_eq!(leg_key("", "", 3), "-");
+        assert_eq!(leg_key(".github/workflows/ci.yml", "test-ubuntu-latest-22", 0), "ci-test-ubuntu-latest-22-0");
+        assert_eq!(leg_key(".github/workflows/ci.yml", "t-../../x y", 3), "ci-t-.._.._x_y-3");
+        assert_eq!(leg_key("", "", 3), "--3");
+        // two legs never share a container name, a log dir or a cleanup filter
+        assert_ne!(leg_key(".github/workflows/ci.yml", "test", 0), leg_key(".github/workflows/ci.yaml", "test", 1), "ci.yml and ci.yaml");
+        assert_ne!(leg_key("ci.yml", "t-a/b", 0), leg_key("ci.yml", "t-a_b", 1), "matrix values that sanitise alike");
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {

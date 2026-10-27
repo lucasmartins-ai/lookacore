@@ -96,7 +96,7 @@ fn docker_leg_runs_the_workflow_steps() {
     assert_eq!(r.steps.iter().map(|s| s.line).collect::<Vec<_>>(), [13, 14, 15, 16, 17, 19, 20]);
     let sha = String::from_utf8(Command::new("git").arg("-C").arg(&dir).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap();
     let log = r.steps[5].log.clone().unwrap();
-    assert_eq!(log, format!(".looka/ci/{}/ci-test/6.log", &sha[..12]));
+    assert_eq!(log, format!(".looka/ci/{}/ci-test-0/6.log", &sha[..12]));
     assert!(std::fs::read_to_string(dir.join(&log)).unwrap().contains("no-such-command: command not found"));
     assert_eq!(r.steps[6].log, None);
     let v = serde_json::to_value(&r).unwrap();
