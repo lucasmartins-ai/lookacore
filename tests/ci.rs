@@ -1018,6 +1018,35 @@ fn steps_of_a_failed_or_skipped_step_read_as_on_github() {
     done(&dir, &home);
 }
 
+/// What `$GITHUB_ENV` set is what every step field after it reads, a `uses:` step's `if:` too: the deploy action runs on
+/// GitHub (left out here, so 2), and so does the run step gated the same way.
+#[test]
+fn github_env_decides_every_step_field_after_it() {
+    if !native_only() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  usesstale:\n    runs-on: macos-latest\n    env:\n      SHOULD_DEPLOY: 'false'\n    steps:\n      - run: echo \"SHOULD_DEPLOY=true\" >> \"$GITHUB_ENV\"\n      - name: deploy action gated by an overridden job env\n        uses: acme/deploy-action@v1\n        if: env.SHOULD_DEPLOY == 'true'\n      - name: run step gated the same way\n        if: env.SHOULD_DEPLOY == 'true'\n        run: echo late-run-sees-true\n";
+    let (dir, home) = wf_repo("usesstale", wf);
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    assert_eq!((code, step_at(&v, 1), step_at(&v, 2)[0].0.clone()), (2, vec![(json!("skipped"), json!("unsupported-uses: acme/deploy-action@v1"))], json!("passed")), "{v}");
+    assert!(std::fs::read_to_string(dir.join(v["legs"][0]["steps"][2]["log"].as_str().unwrap())).unwrap().contains("late-run-sees-true"), "{v}");
+    done(&dir, &home);
+}
+
+/// A step's `continue-on-error` reads the env it really gets: `$GITHUB_ENV` turned it false, so the failure fails the run.
+#[test]
+fn continue_on_error_reads_github_env() {
+    if !native_only() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  coeexpr:\n    runs-on: macos-latest\n    env:\n      ALLOW_FAIL: 'true'\n    steps:\n      - run: echo \"ALLOW_FAIL=false\" >> \"$GITHUB_ENV\"\n      - name: optional only while ALLOW_FAIL is true\n        continue-on-error: ${{ env.ALLOW_FAIL == 'true' }}\n        run: exit 1\n";
+    let (dir, home) = wf_repo("coeexpr", wf);
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    let s = &v["legs"][0]["steps"][1];
+    assert_eq!((code, &s["status"], &s["continueOnError"]), (1, &json!("failed"), &json!(false)), "{v}");
+    done(&dir, &home);
+}
+
 /// Names in `tmp` that start `lkc-ci-<pid>-`: what run `pid` left there.
 fn left_by(tmp: &Path, pid: u32) -> Vec<String> {
     let prefix = format!("lkc-ci-{pid}-");

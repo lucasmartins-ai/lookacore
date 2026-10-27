@@ -28,8 +28,9 @@ pub enum StepKind {
     /// Left out, with the reason to report: `unsupported-uses: x/y@v1`, `unsupported-expression: …`, `unsupported-if: …`,
     /// `if: unknown locally (…)`.
     Skip(String),
-    /// A `run:` step whose `if:` or text reads `env` or `steps` after a step that runs: `$GITHUB_ENV`, `$GITHUB_OUTPUT`
-    /// and how the steps before it went decide it, so it is planned when it is reached (`plan_late`).
+    /// A step a field of which reads `env` or `steps` after a step that may change them: `$GITHUB_ENV`, `$GITHUB_OUTPUT`,
+    /// what an action exports and how the steps before it went decide it, so it is planned when it is reached
+    /// (`plan_late`).
     Late(Box<Late>),
 }
 
@@ -524,6 +525,13 @@ fn image_for(repo: &str, v: &str) -> Option<String> {
     }
 }
 
+/// A setup action's version as text, or `None` when lkc can't read it: an expression it can't evaluate, or one that
+/// reads what it doesn't know (here, `cx` is what the steps before may leave: `worst_case`).
+fn version(v: &str, cx: &Ctx, warn: &mut Vec<String>) -> Option<String> {
+    let mut unknown = vec![];
+    expr::interpolate_known(v, cx, warn, &mut unknown).ok().filter(|_| unknown.is_empty())
+}
+
 /// What a setup action implies for the image: `Some(Some(image))`, `Some(None)` when it implies one we can't
 /// name (an unknown `setup-*`, a version we can't map), `None` for any other step.
 fn toolchain(uses: &str, with: &Value, cx: &Ctx) -> Option<Option<String>> {
@@ -538,7 +546,7 @@ fn toolchain(uses: &str, with: &Value, cx: &Ctx) -> Option<Option<String>> {
         _ => return None,
     };
     let version = match with[key].as_str() {
-        Some(v) => expr::interpolate(v, cx).ok(),
+        Some(v) => version(v, cx, &mut vec![]),
         None if name == "dtolnay/rust-toolchain" => Some(git_ref.to_string()), // its toolchain is its ref: `@stable`, `@1.80`
         None => None,
     };
@@ -546,8 +554,8 @@ fn toolchain(uses: &str, with: &Value, cx: &Ctx) -> Option<Option<String>> {
 }
 
 /// `Step::setup` of a `uses:` step: `None` for any other action, and for a node, python, go or rust setup given no
-/// version (it uses what is on PATH). The version is `None` when lkc can't read it: an expression it can't evaluate, a
-/// `*-version-file`, any version of another `actions/setup-*`. Missing secrets and vars in it are noted in `warn`.
+/// version (it uses what is on PATH). The version is `None` when lkc can't read it (`version`), for a
+/// `*-version-file`, and for any version of another `actions/setup-*`. Missing secrets and vars in it are noted in `warn`.
 fn pinned(uses: &str, with: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Option<(String, Option<String>)> {
     let (name, git_ref) = uses.split_once('@').unwrap_or((uses, ""));
     let name = name.to_ascii_lowercase();
@@ -559,7 +567,7 @@ fn pinned(uses: &str, with: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Option<
         n => return n.strip_prefix("actions/setup-").map(|tool| (tool.to_string(), None)),
     };
     let version = match (&with[key], &with[format!("{key}-file").as_str()]) {
-        (Value::String(v), _) => expr::interpolate_warn(v, cx, warn).ok(),
+        (Value::String(v), _) => version(v, cx, warn),
         (Value::Null, Value::Null) if name == "dtolnay/rust-toolchain" => Some(git_ref.to_string()), // `@stable`, `@1.80`
         (Value::Null, Value::Null) => return None,
         _ => None,
@@ -576,29 +584,43 @@ struct Scope<'a> {
     actions: &'a [&'static str], // `cond`'s
 }
 
-/// `Err` is the reason to report; `tools` collects the images the step's setup action implies, `setup` its `Step::setup`.
-/// The step's own `env:` is in the `env` context of everything it evaluates, its `if:` too, as GitHub's runner merges it.
-/// `taint` gets what a `run:` step runs on that lkc doesn't know (`Step::taint`).
-fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, warn: &mut Vec<String>, setup: &mut Option<(String, Option<String>)>, taint: &mut Vec<String>) -> Result<StepKind, String> {
-    let cx = &env_of(&s["env"], cx, warn)?;
-    if s["if"].as_str().map(|c| cond(c, cx, warn, sc.actions)).transpose()? == Some(false) {
+/// What `step_kind` finds besides the kind: the step's own warnings, `Step::taint`, `Step::continue_on_error`.
+#[derive(Default)]
+struct Found {
+    warn: Vec<String>,
+    taint: Vec<String>,
+    continue_on_error: bool,
+}
+
+/// `Err` is the reason to report. The step's own `env:` is in the `env` context of everything it evaluates, its `if:`
+/// too, as GitHub's runner merges it. A `run:` step's `continue-on-error` that reads what lkc doesn't know leaves the
+/// step out: whether its failure fails the job is unknown.
+fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, f: &mut Found) -> Result<StepKind, String> {
+    let cx = &env_of(&s["env"], cx, &mut f.warn)?;
+    if s["if"].as_str().map(|c| cond(c, cx, &mut f.warn, sc.actions)).transpose()? == Some(false) {
         return Ok(StepKind::Off);
     }
     if let Some(u) = s["uses"].as_str() {
-        tools.extend(toolchain(u, &s["with"], cx));
-        *setup = pinned(u, &s["with"], cx, warn);
+        f.continue_on_error = s["continue-on-error"].as_str().is_some_and(|c| expr::interpolate(c, cx).is_ok_and(|v| v.trim() == "true"));
         return if is_noop(u) { Ok(StepKind::Noop) } else { Err(format!("unsupported-uses: {u}")) };
     }
     let Some(run) = s["run"].as_str() else { return Err("unsupported-step: neither run nor uses".into()) };
+    if let Some(c) = s["continue-on-error"].as_str() {
+        let mut unknown = vec![];
+        f.continue_on_error = ex(expr::interpolate_known(c, cx, &mut f.warn, &mut unknown))?.trim() == "true";
+        if !unknown.is_empty() {
+            return Err(format!("continue-on-error unknown locally ({})", unknown.join("; ")));
+        }
+    }
     let env = cx.env.clone();
-    let script = ex(expr::interpolate_known(run, cx, warn, taint))?;
+    let script = ex(expr::interpolate_known(run, cx, &mut f.warn, &mut f.taint))?;
     let wd = match s["working-directory"].as_str().or(sc.wd) {
-        Some(w) => Some(ex(expr::interpolate_known(w, cx, warn, taint))?),
+        Some(w) => Some(ex(expr::interpolate_known(w, cx, &mut f.warn, &mut f.taint))?),
         None => None,
     };
     // its env, every value of which its process gets
     for why in cx.unknown_env.iter().filter(|(k, _)| env.contains_key(*k)).flat_map(|(_, why)| why) {
-        add(taint, why);
+        add(&mut f.taint, why);
     }
     Ok(StepKind::Run { script, shell: shell_cmd(s["shell"].as_str().or(sc.shell)), wd, env })
 }
@@ -610,10 +632,27 @@ fn skipped(before: &[Step]) -> Map<String, Value> {
     before.iter().filter_map(|b| Some((b.id.clone()?, entry(b)))).collect()
 }
 
-/// A step as `step_kind` plans it, or `Late` when a step `before` it runs and it is a `run:` step that reads `env` or
-/// `steps`. A `uses:` step after one that runs reads an `env` key the plan lacks as unknown (`Ctx::env_open`).
+/// `cx` as the steps `before` one may leave it, for what is read before any of them runs (a setup action's version, as
+/// the image is chosen first): after a step that isn't off, an `env` key nothing set may be set (an action may export
+/// it) and `steps` is not known yet; after one that may run a script, any `env` key may be set (`$GITHUB_ENV`).
+fn worst_case(cx: &Ctx, before: &[Step]) -> Ctx {
+    let mut cx = Ctx { steps: Some(skipped(before)), ..cx.clone() };
+    let why = "{key} may be set by a step before it";
+    if before.iter().any(|b| b.kind != StepKind::Off) {
+        (cx.env_open, cx.steps) = (vec![why.into()], None);
+    }
+    if before.iter().any(|b| matches!(b.kind, StepKind::Run { .. } | StepKind::Late(_) | StepKind::Skip(_))) {
+        for k in cx.env.keys() {
+            add(cx.unknown_env.entry(k.clone()).or_default(), &why.replace("{key}", &format!("env.{k}")));
+        }
+    }
+    cx
+}
+
+/// A step as `step_kind` plans it, or `Late` when a step `before` it isn't off (it may change the `env` and `steps`
+/// contexts: `$GITHUB_ENV`, `$GITHUB_OUTPUT`, what an action exports, how it went) and any field of it GitHub evaluates
+/// when it gets there reads either: its `if:`, text, `env:`, `with:`, `continue-on-error` or `timeout-minutes`.
 fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<String>>, before: &[Step]) -> Step {
-    let ran_before = before.iter().any(|s| matches!(s.kind, StepKind::Run { .. } | StepKind::Late(_)));
     let cx = sc.cx;
     let shown = |t: &str| expr::interpolate(t, cx).unwrap_or_else(|_| t.to_string());
     let name = s["name"]
@@ -622,20 +661,27 @@ fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<Str
         .or_else(|| s["run"].as_str().map(|r| r.lines().next().unwrap_or("").trim().to_string()))
         .or_else(|| s["uses"].as_str().map(str::to_string))
         .unwrap_or_else(|| format!("step {}", i + 1));
-    let continue_on_error = s["continue-on-error"].as_str().is_some_and(|c| shown(c) == "true");
-    let (mut own, mut setup, mut taint) = (vec![], None, vec![]);
-    let late = |c: Vec<String>| c.iter().any(|c| c == "env" || c == "steps");
-    let reads_late = s["if"].as_str().is_some_and(|c| late(expr::contexts(expr::wrapped(c).unwrap_or(c)).unwrap_or_default()))
-        || [s["run"].as_str(), s["working-directory"].as_str().or(sc.wd)].into_iter().flatten().chain(s["env"].as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str())).any(|t| late(expr::text_contexts(t)));
-    let kind = if ran_before && s["run"].is_string() && reads_late {
+    let reads = |c: Vec<String>| c.iter().any(|c| c == "env" || c == "steps");
+    let fields = [s["run"].as_str(), s["working-directory"].as_str().or(sc.wd), s["continue-on-error"].as_str(), s["timeout-minutes"].as_str()];
+    let maps = ["env", "with"].into_iter().flat_map(|m| s[m].as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str()));
+    let reads_late = s["if"].as_str().is_some_and(|c| reads(expr::contexts(expr::wrapped(c).unwrap_or(c)).unwrap_or_default())) || fields.into_iter().flatten().chain(maps).any(|t| reads(expr::text_contexts(t)));
+    let mut f = Found::default();
+    let kind = if reads_late && before.iter().any(|b| b.kind != StepKind::Off) {
         StepKind::Late(Box::new(Late { step: s.clone(), cx: cx.clone(), warn: sc.warn.to_vec(), shell: sc.shell.map(str::to_string), wd: sc.wd.map(str::to_string), actions: sc.actions.to_vec() }))
     } else {
-        let open = if ran_before { vec!["{key} may come from $GITHUB_ENV".to_string()] } else { vec![] };
-        step_kind(s, sc, &Ctx { env_open: open, steps: Some(skipped(before)), ..cx.clone() }, tools, &mut own, &mut setup, &mut taint).unwrap_or_else(StepKind::Skip)
+        step_kind(s, sc, &Ctx { steps: Some(skipped(before)), ..cx.clone() }, &mut f).unwrap_or_else(StepKind::Skip)
     };
-    let warnings = merged(&kind, sc.warn, own);
+    let setup = match s["uses"].as_str() {
+        Some(u) if kind != StepKind::Off => {
+            let at = env_of(&s["env"], &worst_case(cx, before), &mut vec![]).unwrap_or_else(|_| cx.clone());
+            tools.extend(toolchain(u, &s["with"], &at));
+            pinned(u, &s["with"], &at, &mut f.warn)
+        }
+        _ => None,
+    };
+    let warnings = merged(&kind, sc.warn, f.warn);
     let env_keys = s["env"].as_object().map_or(vec![], |m| m.keys().cloned().collect());
-    Step { name, id: s["id"].as_str().map(str::to_string), env_keys, line, kind, continue_on_error, warnings, taint, setup }
+    Step { name, id: s["id"].as_str().map(str::to_string), env_keys, line, kind, continue_on_error: f.continue_on_error, warnings, taint: f.taint, setup }
 }
 
 /// `w` in `to`, once.
@@ -689,9 +735,9 @@ pub fn plan_late(s: &Step, so_far: &SoFar) -> Step {
     cx.env_open = so_far.open.iter().chain(&so_far.taint).cloned().collect();
     (cx.steps, cx.unknown_steps) = (Some(so_far.steps.clone()), so_far.unknown_steps.clone());
     let sc = Scope { cx: &cx, warn: &l.warn, shell: l.shell.as_deref(), wd: l.wd.as_deref(), actions: &l.actions };
-    let (mut own, mut setup, mut taint) = (vec![], None, vec![]);
-    let kind = step_kind(&l.step, &sc, &cx, &mut vec![], &mut own, &mut setup, &mut taint).unwrap_or_else(StepKind::Skip);
-    Step { warnings: merged(&kind, &l.warn, own), kind, taint, ..s.clone() }
+    let mut f = Found::default();
+    let kind = step_kind(&l.step, &sc, &cx, &mut f).unwrap_or_else(StepKind::Skip);
+    Step { warnings: merged(&kind, &l.warn, f.warn), kind, taint: f.taint, continue_on_error: f.continue_on_error, ..s.clone() }
 }
 
 struct Planner<'a> {
@@ -1313,8 +1359,9 @@ mod tests {
         let s = legs(".github/workflows/ci.yml", src, &[], &cx).remove(0).steps;
         assert_eq!(s[0].kind, StepKind::Skip("if: unknown locally (secret DEPLOY_KEY missing)".into()));
         assert_eq!((&s[1].kind, &s[1].warnings), (&StepKind::Off, &vec!["var LH_GATE was empty".to_string()]));
-        assert_eq!((&s[2].kind, s[2].warnings.len()), (&StepKind::Off, 0));
-        assert_eq!(s[3].kind, StepKind::Off, "false before it reads the env value: false for sure");
+        let s2 = plan_late(&s[2], &SoFar::default());
+        assert_eq!((s2.kind, s2.warnings.len()), (StepKind::Off, 0));
+        assert_eq!(reached(&s[3]), StepKind::Off, "false before it reads the env value: false for sure");
     }
 
     /// GitHub merges a step's own `env:` into the `env` context before it evaluates the step's `if:`, so the env pattern
@@ -1325,7 +1372,7 @@ mod tests {
         let kinds = |secrets: Value| {
             let mut cx = pr_ctx("abc123", "acme/app", "feature", "main", "", Map::new());
             cx.secrets = secrets.as_object().unwrap().clone();
-            legs(".github/workflows/ci.yml", src, &[], &cx).remove(0).steps.into_iter().map(|s| s.kind).collect::<Vec<_>>()
+            legs(".github/workflows/ci.yml", src, &[], &cx).remove(0).steps.iter().map(reached).collect::<Vec<_>>()
         };
         let uses = StepKind::Skip("unsupported-uses: foo/bar@v1".into());
         assert!(matches!(&kinds(json!({"TOKEN": "t"}))[..], [StepKind::Run { .. }, u] if *u == uses), "{:?}", kinds(json!({"TOKEN": "t"})));
@@ -1334,9 +1381,8 @@ mod tests {
     }
 
     /// After a step that runs, `$GITHUB_ENV` and `$GITHUB_OUTPUT` may have set what a step reads from `env` or `steps`:
-    /// such a `run:` step is planned when it is reached (`plan_late`), with the env it really gets (the job's, then what
-    /// `$GITHUB_ENV` carried, then its own) and the `steps` context so far. A `uses:` step there that reads an `env` key
-    /// the plan lacks is unknown, never a known null.
+    /// such a step, `run:` or `uses:`, is planned when it is reached (`plan_late`), with the env it really gets (the
+    /// job's, then what `$GITHUB_ENV` carried, then its own) and the `steps` context so far.
     #[test]
     fn what_github_env_and_outputs_decide_is_planned_when_reached() {
         let src = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      JOB: j\n    steps:\n      - if: env.FLAG == 'true'\n        run: echo first\n      - id: changes\n        run: echo FLAG=true >> \"$GITHUB_ENV\"\n      - name: gate\n        if: env.FLAG == 'true' && steps.changes.outputs.web == 'true'\n        run: echo ${{ env.FLAG }} ${{ env.JOB }}\n      - name: plain\n        run: echo no expression\n      - uses: foo/bar@v1\n        if: env.FLAG == 'true'\n      - uses: actions/checkout@v4\n        if: env.JOB == 'j'\n";
@@ -1347,8 +1393,9 @@ mod tests {
         assert_eq!(s[1].id.as_deref(), Some("changes"));
         assert!(matches!(s[2].kind, StepKind::Late(_)), "{:?}", s[2].kind);
         let late = |carried: std::collections::BTreeMap<String, String>, steps: Map<String, Value>| plan_late(&s[2], &SoFar { env: carried, steps, ..SoFar::default() }).kind;
-        assert_eq!(s[4].kind, StepKind::Skip("if: unknown locally (env.FLAG may come from $GITHUB_ENV)".into()));
-        assert_eq!(s[5].kind, StepKind::Noop, "JOB is planned: known");
+        let uses = |carried: std::collections::BTreeMap<String, String>| plan_late(&s[4], &SoFar { env: carried, ..SoFar::default() }).kind;
+        assert!(matches!((&s[4].kind, &s[5].kind), (StepKind::Late(_), StepKind::Late(_))), "{:?}", s[4].kind);
+        assert_eq!(reached(&s[5]), StepKind::Noop, "JOB is planned: known");
         let carried = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>();
         let changes = |web: &str| json!({"changes": {"outputs": {"web": web}, "outcome": "success", "conclusion": "success"}}).as_object().unwrap().clone();
         let k = late(carried(&[("FLAG", "true")]), changes("true"));
@@ -1358,6 +1405,20 @@ mod tests {
         assert_eq!(late(carried(&[("FLAG", "true")]), changes("false")), StepKind::Off);
         let stood_in = json!({"changes": null}).as_object().unwrap().clone(); // an action lkc stood in for
         assert_eq!(late(carried(&[("FLAG", "true")]), stood_in), StepKind::Skip("unsupported-if: steps.changes.outputs.web".into()));
+        assert_eq!((uses(carried(&[])), uses(carried(&[("FLAG", "true")]))), (StepKind::Off, StepKind::Skip("unsupported-uses: foo/bar@v1".into())), "a uses: step's if: too");
+    }
+
+    /// The image is chosen before the leg starts, so a setup action's version is read then, as the steps before it may
+    /// leave the env: a key the workflow sets stays known after an action lkc stands in for (which may only add keys),
+    /// but after a step that runs, `$GITHUB_ENV` may have changed it, so the version is unknown: no image.
+    #[test]
+    fn a_setup_version_a_step_before_may_change_is_unknown() {
+        let wf = |first: &str| plan_of(&format!("on: pull_request\nenv:\n  NODE: '22'\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - {first}\n      - uses: actions/setup-node@v4\n        with:\n          node-version: ${{{{ env.NODE }}}}\n      - run: node -v\n")).remove(0);
+        let node = |v: Option<&str>| Some(("node".to_string(), v.map(str::to_string)));
+        let l = wf("uses: actions/checkout@v4");
+        assert_eq!((l.image.as_deref(), &l.steps[1].setup), (Some("node:22-bookworm"), &node(Some("22"))));
+        let l = wf("run: echo NODE=20 >> \"$GITHUB_ENV\"");
+        assert_eq!((l.at, l.reason.as_deref(), &l.steps[1].setup), (Where::NotRun, Some("needs-image"), &node(None)));
     }
 
     /// A step whose `if:` is false here is false on GitHub too (`Off`): GitHub skips it, so `steps.<id>` reads `skipped`,

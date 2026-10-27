@@ -235,7 +235,7 @@ fn mismatch(tool: &str, wanted: Option<&str>, version: &str) -> Option<String> {
 /// run: none after the first such, which would run on the wrong toolchain and fail through no fault of the change.
 fn check_toolchains(leg: &mut Leg, ws: &str) -> usize {
     for (i, s) in leg.steps.iter_mut().enumerate() {
-        let (StepKind::Noop, Some((tool, wanted))) = (&s.kind, &s.setup) else { continue };
+        let (StepKind::Noop | StepKind::Late(_), Some((tool, wanted))) = (&s.kind, &s.setup) else { continue };
         let argv: &[&str] = match tool.as_str() {
             "node" => &["node", "--version"],
             "python" => &["python3", "--version"],

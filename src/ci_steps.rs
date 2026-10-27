@@ -132,6 +132,7 @@ pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Pa
                 (r.status, r.reason) = ("skipped".into(), Some(mask(why, masks)));
             }
             r.warnings = step.warnings.clone();
+            r.continue_on_error = step.continue_on_error || leg.continue_on_error;
         }
         let StepKind::Run { script, shell, wd, env } = &step.kind else {
             let off = step.kind == StepKind::Off;
