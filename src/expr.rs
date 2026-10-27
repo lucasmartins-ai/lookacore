@@ -1,4 +1,4 @@
-//! The `${{ }}` subset `lkc ci` can evaluate locally: literals, `github`/`env`/`matrix`/`runner`/`secrets`
+//! The `${{ }}` subset `lkc ci` can evaluate locally: literals, `github`/`env`/`matrix`/`runner`/`secrets`/`vars`
 //! paths, `== != && || !`, parentheses and `startsWith`/`contains`/`fromJSON`. Everything else is an `Err` that
 //! names the unsupported part, so the caller can leave that job or step out and say why.
 
@@ -11,6 +11,7 @@ pub struct Ctx {
     pub matrix: Map<String, Value>,
     pub runner: Map<String, Value>,
     pub secrets: Map<String, Value>,
+    pub vars: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -230,31 +231,33 @@ fn get_ci<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {
     m.get(k).or_else(|| m.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v))
 }
 
-/// A context path. An unknown property of `env`, `matrix`, `secrets` or `github.event` is null, as on GitHub (a
-/// missing secret is also noted in `warn`). `github` and `runner` have fields with real values that lkc does not
-/// provide (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any other context
-/// (`steps`, `needs`, `inputs`, `vars`, ...) is an error: all of these name the whole path.
+/// A context path. An unknown property of `env`, `matrix`, `secrets`, `vars` or `github.event` is null, as on GitHub
+/// (a missing secret or var is also noted in `warn`). `github` and `runner` have fields with real values that lkc does
+/// not provide (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any other context
+/// (`steps`, `needs`, `inputs`, ...) is an error: all of these name the whole path.
 fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
     let mut segs = p.split('.');
     let head = segs.next().unwrap_or("").to_ascii_lowercase();
-    let (map, known): (&Map<String, Value>, Option<&[&str]>) = match head.as_str() {
-        "github" => (&ctx.github, Some(&["sha", "ref", "event_name", "workspace", "repository", "head_ref", "base_ref", "event"])),
-        "runner" => (&ctx.runner, Some(&["os", "arch"])),
-        "env" => (&ctx.env, None),
-        "matrix" => (&ctx.matrix, None),
-        "secrets" => (&ctx.secrets, None),
+    let (map, known, missing): (&Map<String, Value>, Option<&[&str]>, Option<&str>) = match head.as_str() {
+        "github" => (&ctx.github, Some(&["sha", "ref", "event_name", "workspace", "repository", "head_ref", "base_ref", "event"]), None),
+        "runner" => (&ctx.runner, Some(&["os", "arch"]), None),
+        "env" => (&ctx.env, None, None),
+        "matrix" => (&ctx.matrix, None, None),
+        "secrets" => (&ctx.secrets, None, Some("secret")),
+        "vars" => (&ctx.vars, None, Some("var")),
         _ => return Err(p.to_string()),
     };
     let Some(first) = segs.next() else {
-        // the whole of `secrets` would print every secret, and `github`/`runner` hold fields lkc doesn't provide
-        return if known.is_none() && head != "secrets" { Ok(Value::Object(map.clone())) } else { Err(p.to_string()) };
+        // the whole of `secrets` would print every secret, and `github`/`runner` hold fields lkc doesn't provide;
+        // `vars` goes with `secrets`, as the spec has it
+        return if known.is_none() && missing.is_none() { Ok(Value::Object(map.clone())) } else { Err(p.to_string()) };
     };
     if known.is_some_and(|k| !k.iter().any(|n| n.eq_ignore_ascii_case(first))) {
         return Err(p.to_string());
     }
     let mut cur = get_ci(map, first);
-    if head == "secrets" && cur.is_none() {
-        let w = format!("secret {first} was empty");
+    if let (Some(what), None) = (missing, cur) {
+        let w = format!("{what} {first} was empty");
         if !warn.contains(&w) {
             warn.push(w);
         }
@@ -309,7 +312,8 @@ pub fn eval(src: &str, ctx: &Ctx) -> Result<Value, String> {
     eval_warn(src, ctx, &mut vec![])
 }
 
-fn eval_warn(src: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
+/// `eval`, noting each missing secret or var once in `warn`, as `interpolate_warn` does.
+pub fn eval_warn(src: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
     let mut p = Parser { toks: lex(src)?, at: 0 };
     let node = p.or()?;
     match p.toks.get(p.at) {
@@ -346,7 +350,8 @@ pub fn interpolate(s: &str, ctx: &Ctx) -> Result<String, String> {
     interpolate_warn(s, ctx, &mut vec![])
 }
 
-/// `interpolate`, noting each missing secret (substituted as empty) once in `warn` as `secret X was empty`.
+/// `interpolate`, noting each missing secret or var (substituted as empty) once in `warn` as `secret X was empty` or
+/// `var X was empty`.
 pub fn interpolate_warn(s: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<String, String> {
     let (mut out, mut rest) = (String::new(), s);
     while let Some((pre, e, post)) = split_expr(rest)? {
@@ -397,7 +402,7 @@ mod tests {
     fn unsupported_parts_are_named() {
         assert!(eval("toJSON(x)", &ctx()).unwrap_err().contains("toJSON"));
         assert_eq!(eval("hashFiles('x') != ''", &ctx()).unwrap_err(), "hashFiles");
-        for p in ["steps.a.outputs.b", "needs.a.result", "inputs.x", "vars.y", "job.status", "strategy.job-index"] {
+        for p in ["steps.a.outputs.b", "needs.a.result", "inputs.x", "job.status", "strategy.job-index"] {
             assert_eq!(eval(p, &ctx()).unwrap_err(), p);
         }
         assert!(eval("1 < 2", &ctx()).unwrap_err().contains('<'));
@@ -449,6 +454,21 @@ mod tests {
         }
         assert_eq!(interpolate("x ${{ secrets }}", &c).unwrap_err(), "secrets", "never the whole map");
         assert_eq!(eval("matrix", &c).unwrap(), json!({"os": "ubuntu-latest"}), "env and matrix still read whole");
+    }
+
+    /// A repo variable that isn't set reads as an empty string on GitHub; lkc says so once, as for a secret.
+    #[test]
+    fn vars_resolve_and_missing_ones_are_empty_with_a_warning() {
+        let mut c = ctx();
+        c.vars.insert("GATE".into(), json!("on"));
+        let mut w = vec![];
+        let s = interpolate_warn("${{ vars.GATE }}|${{ vars.gate }}|${{ vars.NOPE }}|${{ vars.NOPE }}", &c, &mut w).unwrap();
+        assert_eq!((s.as_str(), w), ("on|on||", vec!["var NOPE was empty".to_string()]));
+        let mut w = vec![];
+        assert_eq!(eval_warn("vars.LH_GATE", &c, &mut w).unwrap(), json!(null), "falsy, as GitHub's ''");
+        assert_eq!(w, ["var LH_GATE was empty"]);
+        assert_eq!(eval("vars", &c).unwrap_err(), "vars", "never the whole map, as for secrets");
+        assert_eq!(interpolate("x ${{ VARS }}", &c).unwrap_err(), "VARS");
     }
 
     #[test]

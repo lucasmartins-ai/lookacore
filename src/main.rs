@@ -62,7 +62,8 @@ usage: looka <command> [args] [--root DIR] [--json]
                               from committing, while the changes introduce failures
   ci [--rev REV]              run the pull_request jobs of .github/workflows at REV (default HEAD) before a
                               push: ubuntu-* legs in Docker, macos-* legs on this Mac, windows-* left to GitHub;
-                              secrets from ~/.config/lkc/ci-secrets/<owner>/<name>.env (mode 0600);
+                              secrets from ~/.config/lkc/ci-secrets/<owner>/<name>.env (mode 0600),
+                              vars from ~/.config/lkc/ci-vars/<owner>/<name>.env;
                               exit 1 when a step fails, 2 when not verified
   diagnose                    parse compiler/test output from stdin
   mcp                         serve all of the above as MCP tools over stdio

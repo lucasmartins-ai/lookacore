@@ -61,7 +61,7 @@ fn repo(name: &str) -> PathBuf {
 }
 
 fn leg_of(dir: &Path) -> Leg {
-    let mut legs = workflow::plan(dir, "HEAD", &Map::new()).unwrap();
+    let mut legs = workflow::plan(dir, "HEAD", &Map::new(), &Map::new()).unwrap();
     assert_eq!(legs.len(), 1);
     legs.remove(0)
 }
@@ -336,6 +336,27 @@ fn missing_secret_is_empty_with_a_warning() {
     let s = &v["legs"][0]["steps"][0];
     assert_eq!((code, &v["legs"][0]["where"], &s["status"]), (0, &json!("docker"), &json!("passed")), "{v}");
     assert_eq!(s["warnings"], json!(["secret NOPE was empty"]));
+    done(&dir, &home);
+}
+
+/// `vars.*` come from `~/.config/lkc/ci-vars/<owner>/<name>.env`, which needs no 0600 and is not masked. A missing var
+/// is empty with a warning, and a step an empty var turns off is a no-op, so the run is still verified.
+#[test]
+fn vars_come_from_the_vars_file() {
+    use std::os::unix::fs::PermissionsExt;
+    if !docker_up() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      FROM_VAR: ${{ vars.GREETING }}\n    steps:\n      - name: lighthouse\n        if: vars.LH_GATE\n        run: exit 1\n      - name: greet ${{ vars.GREETING }}\n        run: test \"$FROM_VAR\" = hello && test \"${{ vars.GREETING }}\" = hello && test -z \"${{ vars.NOPE }}\"\n";
+    let (dir, home) = wf_repo("vars", wf);
+    let path = home.join(".config/lkc/ci-vars/acme/vars.env");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "# a comment\n\nGREETING=hello\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, v) = ci_json(&dir, &home, &[]);
+    let s = &v["legs"][0]["steps"];
+    assert_eq!((code, &s[0]["status"], &s[0]["warnings"]), (0, &json!("passed"), &json!(["var LH_GATE was empty"])), "{v}");
+    assert_eq!((&s[1]["name"], &s[1]["status"], &s[1]["warnings"]), (&json!("greet hello"), &json!("passed"), &json!(["var NOPE was empty"])), "{v}");
     done(&dir, &home);
 }
 

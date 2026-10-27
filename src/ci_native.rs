@@ -277,26 +277,36 @@ pub fn run_native(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, s
     out
 }
 
-/// `KEY=value` lines of `~/.config/lkc/ci-secrets/<owner>/<name>.env`, `<owner>/<name>` from the origin remote; blank
-/// lines and `#` comments skipped. No remote or no file: no secrets. A file anyone but its owner can read is refused.
-pub fn secrets(root: &Path) -> Result<Map<String, Value>, String> {
+/// `KEY=value` lines of `~/.config/lkc/<dir>/<owner>/<name>.env`, `<owner>/<name>` from the origin remote; blank lines
+/// and `#` comments skipped. No remote or no file: none. A `private` file anyone but its owner can read is refused.
+fn env_file(root: &Path, dir: &str, private: bool) -> Result<Map<String, Value>, String> {
     let slug = workflow::git_line(root, &["config", "--get", "remote.origin.url"]).map(|u| workflow::repo_slug(&u)).unwrap_or_default();
     let (Some((owner, name)), Some(home)) = (slug.split_once('/'), std::env::var_os("HOME")) else { return Ok(Map::new()) };
     if [owner, name].iter().any(|p| matches!(*p, "." | "..")) {
         return Ok(Map::new());
     }
-    let path = Path::new(&home).join(".config/lkc/ci-secrets").join(owner).join(format!("{name}.env"));
+    let path = Path::new(&home).join(".config/lkc").join(dir).join(owner).join(format!("{name}.env"));
     let mode = match std::fs::metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
         Ok(m) => m.permissions().mode() & 0o777,
     };
-    if mode != 0o600 {
+    if private && mode != 0o600 {
         return Err(format!("secrets file must be mode 0600: {}", path.display()));
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let lines = text.lines().map(str::trim_start).filter(|l| !l.is_empty() && !l.starts_with('#'));
     Ok(lines.filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_string(), Value::from(v))).collect())
+}
+
+/// `secrets.*`: `~/.config/lkc/ci-secrets/<owner>/<name>.env`, mode 0600.
+pub fn secrets(root: &Path) -> Result<Map<String, Value>, String> {
+    env_file(root, "ci-secrets", true)
+}
+
+/// `vars.*`: `~/.config/lkc/ci-vars/<owner>/<name>.env`, any mode. Not secrets: GitHub doesn't mask them either.
+pub fn vars(root: &Path) -> Result<Map<String, Value>, String> {
+    env_file(root, "ci-vars", false)
 }
 
 fn local(l: &LegResult) -> bool {
@@ -368,7 +378,7 @@ fn legs(root: &Path, rev: &str, report: &mut Report) -> Result<Vec<LegResult>, S
     let (_, sha) = ci_run::commit(root, rev)?;
     report.rev = sha.clone();
     let secrets = secrets(root)?;
-    let legs = workflow::plan(root, &sha, &secrets)?;
+    let legs = workflow::plan(root, &sha, &secrets, &vars(root)?)?;
     if legs.is_empty() {
         return Err("no workflow runs on pull_request".into());
     }

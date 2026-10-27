@@ -33,8 +33,10 @@ pub struct Step {
     pub line: usize,
     pub kind: StepKind,
     pub continue_on_error: bool,
-    /// `secret X was empty` for each `secrets.X` the leg's secrets lack, in what this step runs (script, `working-directory`,
-    /// or its env, which includes the workflow's and job's). Only `Run` steps have any; the empty substitution is kept.
+    /// `secret X was empty` for each `secrets.X` the leg's secrets lack, and `var X was empty` for each `vars.X` its vars
+    /// lack, in what this step runs (its `if:`, script, `working-directory`, or its env, which includes the workflow's
+    /// and job's, and the job's `if:`); the empty substitution is kept. A step that runs nothing has only the vars its own
+    /// `if:` and `with:` read.
     pub warnings: Vec<String>,
     /// The toolchain a setup action pins, `(tool, version)`: node, python, go or rust, the version `None` when it is
     /// given in a way lkc can't read. A Docker leg has it as its image; a native leg checks the host against it.
@@ -104,7 +106,8 @@ impl Leg {
 /// place of this, in each step's script, shell, `working-directory` and env.
 pub const NATIVE_WS: &str = "/__lkc_native_ws__";
 
-/// The context of a pull request build of `sha`: what `github.*`, `runner.*` and `secrets.*` read in a leg.
+/// The context of a pull request build of `sha`: what `github.*`, `runner.*` and `secrets.*` read in a leg. `plan` adds
+/// `vars.*`.
 pub fn pr_ctx(sha: &str, repository: &str, head_ref: &str, secrets: Map<String, Value>) -> Ctx {
     let obj = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect::<Map<String, Value>>();
     Ctx {
@@ -230,9 +233,9 @@ fn ex<T>(r: Result<T, String>) -> Result<T, String> {
     r.map_err(|e| format!("unsupported-expression: {e}"))
 }
 
-/// An `if:` value: with or without `${{ }}`.
-fn cond(s: &str, cx: &Ctx) -> Result<bool, String> {
-    expr::eval(expr::wrapped(s).unwrap_or(s), cx).map(|v| expr::truthy(&v))
+/// An `if:` value: with or without `${{ }}`. Missing secrets and vars are noted in `warn`.
+fn cond(s: &str, cx: &Ctx, warn: &mut Vec<String>) -> Result<bool, String> {
+    expr::eval_warn(expr::wrapped(s).unwrap_or(s), cx, warn).map(|v| expr::truthy(&v))
 }
 
 /// `raw` (an `env:` map) on top of `base`; each value may use `${{ }}` over the env visible at its level, which is `base`.
@@ -408,7 +411,8 @@ fn toolchain(uses: &str, with: &Value, cx: &Ctx) -> Option<Option<String>> {
 
 /// `Step::setup` of a `uses:` step: `None` for any other action, and for a setup action given no version (it uses what
 /// is on PATH). The version is `None` when lkc can't read it: an expression it can't evaluate, a `*-version-file`.
-fn pinned(uses: &str, with: &Value, cx: &Ctx) -> Option<(String, Option<String>)> {
+/// Missing secrets and vars in it are noted in `warn`.
+fn pinned(uses: &str, with: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Option<(String, Option<String>)> {
     let (name, git_ref) = uses.split_once('@').unwrap_or((uses, ""));
     let name = name.to_ascii_lowercase();
     let (tool, key) = match name.as_str() {
@@ -419,7 +423,7 @@ fn pinned(uses: &str, with: &Value, cx: &Ctx) -> Option<(String, Option<String>)
         _ => return None,
     };
     let version = match (&with[key], &with[format!("{key}-file").as_str()]) {
-        (Value::String(v), _) => expr::interpolate(v, cx).ok(),
+        (Value::String(v), _) => expr::interpolate_warn(v, cx, warn).ok(),
         (Value::Null, Value::Null) if name == "dtolnay/rust-toolchain" => Some(git_ref.to_string()), // `@stable`, `@1.80`
         (Value::Null, Value::Null) => return None,
         _ => None,
@@ -439,7 +443,7 @@ struct Scope<'a> {
 /// `Err` is the reason to report; `tools` collects the images the step's setup action implies, `setup` its `Step::setup`.
 fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, warn: &mut Vec<String>, setup: &mut Option<(String, Option<String>)>) -> Result<StepKind, String> {
     if let Some(c) = s["if"].as_str() {
-        match cond(c, cx) {
+        match cond(c, cx, warn) {
             Ok(true) => {}
             Ok(false) => return Ok(StepKind::Noop),
             Err(e) => return Err(format!("unsupported-if: {e}")),
@@ -447,7 +451,7 @@ fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, w
     }
     if let Some(u) = s["uses"].as_str() {
         tools.extend(toolchain(u, &s["with"], cx));
-        *setup = pinned(u, &s["with"], cx);
+        *setup = pinned(u, &s["with"], cx, warn);
         return if is_noop(u) { Ok(StepKind::Noop) } else { Err(format!("unsupported-uses: {u}")) };
     }
     let Some(run) = s["run"].as_str() else { return Err("unsupported-step: neither run nor uses".into()) };
@@ -473,11 +477,15 @@ fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<Str
         .or_else(|| s["uses"].as_str().map(str::to_string))
         .unwrap_or_else(|| format!("step {}", i + 1));
     let continue_on_error = s["continue-on-error"].as_str().is_some_and(|c| shown(c) == "true");
-    let mut warnings = sc.warn.to_vec();
-    let mut setup = None;
-    let kind = step_kind(s, sc, &cx, tools, &mut warnings, &mut setup).unwrap_or_else(StepKind::Skip);
-    if !matches!(kind, StepKind::Run { .. }) {
-        warnings.clear(); // nothing runs
+    let (mut own, mut setup) = (vec![], None);
+    let kind = step_kind(s, sc, &cx, tools, &mut own, &mut setup).unwrap_or_else(StepKind::Skip);
+    // a step that runs nothing uses no env or secret, but keeps the vars that made it what it is (its `if:`, `with:`)
+    let runs = matches!(kind, StepKind::Run { .. });
+    let mut warnings = if runs { sc.warn.to_vec() } else { vec![] };
+    for w in own.into_iter().filter(|w| runs || w.starts_with("var ")) {
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
     }
     Step { name, line, kind, continue_on_error, warnings, setup }
 }
@@ -501,8 +509,9 @@ impl Planner<'_> {
         base.needs = needs_of(job);
         base.timeout_min = job["timeout-minutes"].as_str().and_then(|t| t.trim().parse().ok()).unwrap_or(15);
         base.runs_on = job["runs-on"].as_str().unwrap_or("").to_string();
+        let mut warn = vec![]; // what the job's `if:` read empty, carried by its run steps
         if let Some(c) = job["if"].as_str() {
-            match cond(c, self.ctx) {
+            match cond(c, self.ctx, &mut warn) {
                 Ok(true) => {}
                 Ok(false) => return vec![],
                 Err(e) => return vec![base.not_run(format!("unsupported-if: {e}"))],
@@ -510,12 +519,12 @@ impl Planner<'_> {
         }
         let order = idx.map(|i| matrix_keys(&self.ls, i)).unwrap_or_default();
         match expand(&job["strategy"]["matrix"], &order, self.ctx) {
-            Ok(combos) => combos.into_iter().map(|c| self.leg(base.clone(), job, idx, c)).collect(),
+            Ok(combos) => combos.into_iter().map(|c| self.leg(base.clone(), job, idx, c, &warn)).collect(),
             Err(reason) => vec![base.not_run(reason)],
         }
     }
 
-    fn leg(&self, mut leg: Leg, job: &Value, idx: Option<usize>, combo: Combo) -> Leg {
+    fn leg(&self, mut leg: Leg, job: &Value, idx: Option<usize>, combo: Combo, warn: &[String]) -> Leg {
         leg.id = combo.iter().fold(leg.job.clone(), |id, (_, v)| format!("{id}-{}", expr::text(v)));
         leg.matrix = combo.into_iter().collect();
         let mut cx = self.ctx.clone();
@@ -541,7 +550,7 @@ impl Planner<'_> {
             cx.github.insert("workspace".into(), NATIVE_WS.into());
         }
         if at != Where::GithubOnly {
-            if let Err(reason) = self.plan_steps(&mut leg, job, idx, &cx) {
+            if let Err(reason) = self.plan_steps(&mut leg, job, idx, &cx, warn) {
                 leg.services.clear();
                 leg.steps.clear();
                 return leg.not_run(reason);
@@ -550,9 +559,10 @@ impl Planner<'_> {
         leg
     }
 
-    /// Env, services, steps and (for Docker) the image of one leg. `Err` is the reason the whole leg is left out.
-    fn plan_steps(&self, leg: &mut Leg, job: &Value, idx: Option<usize>, cx: &Ctx) -> Result<(), String> {
-        let mut env_warn = vec![];
+    /// Env, services, steps and (for Docker) the image of one leg. `Err` is the reason the whole leg is left out. `warn`
+    /// is what the job's `if:` read empty.
+    fn plan_steps(&self, leg: &mut Leg, job: &Value, idx: Option<usize>, cx: &Ctx, warn: &[String]) -> Result<(), String> {
+        let mut env_warn = warn.to_vec();
         let wf_env = env_of(&self.wf["env"], &Map::new(), cx, &mut env_warn)?;
         let env = env_of(&job["env"], &wf_env, cx, &mut env_warn)?;
         let docker = leg.at == Where::Docker;
@@ -649,7 +659,7 @@ pub fn repo_slug(url: &str) -> String {
 
 /// Plans every workflow under `.github/workflows` as it is at `rev`, read with `git ls-tree` and `git show`, never
 /// from the working tree: the uncommitted edits are not what a push sends.
-pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>) -> Result<Vec<Leg>, String> {
+pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>, vars: &Map<String, Value>) -> Result<Vec<Leg>, String> {
     if rev.is_empty() || rev.starts_with('-') {
         return Err(format!("{rev}: not a revision"));
     }
@@ -658,7 +668,7 @@ pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>) -> Result<Vec<
     let repo = git_line(root, &["config", "--get", "remote.origin.url"]).map(|u| repo_slug(&u)).unwrap_or_default();
     // the PR's branch is the checked-out one, when `rev` is its tip
     let head_ref = if git_line(root, &["rev-parse", "HEAD"]).is_ok_and(|h| h == sha) { git_line(root, &["symbolic-ref", "-q", "--short", "HEAD"]).unwrap_or_default() } else { String::new() };
-    let ctx = pr_ctx(&sha, &repo, &head_ref, secrets.clone());
+    let ctx = Ctx { vars: vars.clone(), ..pr_ctx(&sha, &repo, &head_ref, secrets.clone()) };
     let mut out = vec![];
     for path in ls_tree(root, &sha, ".github/workflows")?.into_iter().filter(|p| p.ends_with(".yml") || p.ends_with(".yaml")) {
         let src = git(root, &["show", &format!("{sha}:{path}")])?;
@@ -837,6 +847,28 @@ mod tests {
         assert_eq!(w, [vec!["secret DBPW was empty"], vec![]]);
     }
 
+    /// `vars.*` in a step's `if:`, `env:`, `run:` and `with:`, and in a job's `if:` and `env:`: the repo's value, else
+    /// empty with a warning on the step. A step an empty var turns off is the usual false-`if` no-op, not skipped.
+    #[test]
+    fn vars_resolve_everywhere_and_missing_ones_warn() {
+        let src = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    if: vars.SKIP != 'true'\n    env:\n      JOBV: ${{ vars.JOBV }}\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: ${{ vars.NODE }}\n      - name: lighthouse\n        if: vars.LH_GATE\n        run: npx lhci autorun\n      - if: vars.ON\n        env:\n          V: ${{ vars.ON }}\n        run: echo ${{ vars.ON }} ${{ vars.NOPE }}\n  off:\n    runs-on: ubuntu-latest\n    if: vars.OFF_JOB\n    steps:\n      - run: never\n";
+        let mut cx = pr_ctx("abc123", "acme/app", "feature", Map::new());
+        cx.vars = json!({"NODE": "22", "ON": "yes"}).as_object().unwrap().clone();
+        let l = legs(".github/workflows/ci.yml", src, &[], &cx);
+        assert_eq!(l.len(), 1, "a job whose if: reads an empty var is off, as on GitHub");
+        assert_eq!((l[0].at, l[0].image.as_deref()), (Where::Docker, Some("node:22-bookworm")), "with: reads vars");
+        let s = &l[0].steps;
+        assert_eq!((&s[0].kind, s[0].warnings.len()), (&StepKind::Noop, 0));
+        assert_eq!((&s[1].kind, &s[1].warnings), (&StepKind::Noop, &vec!["var LH_GATE was empty".to_string()]), "a no-op, not skipped");
+        let StepKind::Run { script, env, .. } = &s[2].kind else { panic!("{:?}", s[2]) };
+        assert_eq!((script.as_str(), &env["V"], &env["JOBV"]), ("echo yes ", &json!("yes"), &json!("")));
+        assert_eq!(s[2].warnings, ["var SKIP was empty", "var JOBV was empty", "var NOPE was empty"]);
+        cx.vars.remove("NODE");
+        let l = legs(".github/workflows/ci.yml", src, &[], &cx);
+        assert_eq!((l[0].at, l[0].reason.as_deref()), (Where::NotRun, Some("needs-image")));
+        assert_eq!(l[0].steps[0].warnings, ["var NODE was empty"], "why there is no image");
+    }
+
     fn with_matrix(extra: &str) -> String {
         format!("name: CI\non: pull_request\njobs:\n  test:\n    runs-on: ${{{{ matrix.os }}}}\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-latest]\n        {extra}\n    steps:\n      - run: hi\n")
     }
@@ -893,20 +925,20 @@ mod tests {
     #[test]
     fn plan_reads_workflows_at_rev() {
         let dir = temp_repo("rev");
-        let l = plan(&dir, "HEAD", &Map::new()).unwrap();
+        let l = plan(&dir, "HEAD", &Map::new(), &Map::new()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(l.len(), 1, "the untracked workflow is not at HEAD");
         assert_eq!(l[0].workflow, ".github/workflows/pr.yml");
         let StepKind::Run { script, .. } = &l[0].steps[0].kind else { panic!() };
         assert_eq!(script, "echo old");
         assert_eq!(l[0].dockerfile.as_deref(), Some(".looka/ci/test.Dockerfile"));
-        assert!(plan(&dir, "HEAD", &Map::new()).is_err(), "not a repository any more");
+        assert!(plan(&dir, "HEAD", &Map::new(), &Map::new()).is_err(), "not a repository any more");
     }
 
     #[test]
     fn plan_finds_the_repo_from_a_subdirectory_root() {
         let dir = temp_repo("subdir");
-        let l = plan(&dir.join("sub/deep"), "HEAD", &Map::new()).unwrap();
+        let l = plan(&dir.join("sub/deep"), "HEAD", &Map::new(), &Map::new()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].workflow, ".github/workflows/pr.yml");
@@ -915,7 +947,7 @@ mod tests {
 
     #[test]
     fn plan_refuses_an_option_as_rev() {
-        let e = plan(std::path::Path::new("."), "--output=/tmp/x", &Map::new()).unwrap_err();
+        let e = plan(std::path::Path::new("."), "--output=/tmp/x", &Map::new(), &Map::new()).unwrap_err();
         assert!(e.contains("--output"), "{e}");
     }
 
