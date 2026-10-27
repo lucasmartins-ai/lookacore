@@ -107,14 +107,35 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Removes what earlier runs left behind when killed before their cleanup: containers labelled `lkc.ci` whose
-/// `lkc.ci.started` is over an hour old. Containers without the label are never touched.
-fn sweep() {
-    let Ok(rows) = docker(&["ps", "-a", "--filter", "label=lkc.ci", "--format", "{{.ID}} {{.Label \"lkc.ci.started\"}}"]) else { return };
+/// Whether process `pid` exists: `kill(pid, 0)` fails with ESRCH only when it doesn't (EPERM: it does, another
+/// user's). A missing or odd pid is no owner (0 and negatives would name process groups).
+// ponytail: a recycled pid keeps an orphan until that process exits; harmless, the next sweep gets it
+fn alive(pid: &str) -> bool {
+    match pid.trim().parse::<i32>() {
+        // SAFETY: signal 0 only checks that the process exists; nothing is sent
+        Ok(p) if p > 0 => (unsafe { libc::kill(p, 0) }) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH),
+        _ => false,
+    }
+}
+
+/// The id in a `docker ps` row (`id`, `lkc.ci`, `lkc.ci.started`, `lkc.ci.pid`, tab-separated) when the container is
+/// an orphan: over an hour old, not this run's, and the lkc process that started it is gone. Age alone is not
+/// enough: a leg runs for up to 6 h, and another lkc may be running one.
+fn orphan<'a>(row: &'a str, run_id: &str, cutoff: u64) -> Option<&'a str> {
+    let v: Vec<&str> = row.split('\t').collect();
+    let [id, run, started, pid] = v[..] else { return None };
+    let old = started.trim().parse::<u64>().is_ok_and(|t| t < cutoff);
+    (old && run != run_id && !alive(pid)).then_some(id)
+}
+
+/// Removes what earlier runs left behind when killed before their cleanup. Only containers labelled `lkc.ci`.
+fn sweep(run_id: &str) {
+    let format = "{{.ID}}\t{{.Label \"lkc.ci\"}}\t{{.Label \"lkc.ci.started\"}}\t{{.Label \"lkc.ci.pid\"}}";
+    let Ok(rows) = docker(&["ps", "-a", "--filter", "label=lkc.ci", "--format", format]) else { return };
     let cutoff = now_secs().saturating_sub(3600);
-    let old: Vec<&str> = rows.lines().filter_map(|l| l.split_once(' ')).filter(|(_, t)| t.trim().parse::<u64>().is_ok_and(|t| t < cutoff)).map(|(id, _)| id).collect();
-    if !old.is_empty() {
-        let _ = docker(&[&["rm", "-f", "-v"][..], &old].concat());
+    let gone: Vec<&str> = rows.lines().filter_map(|r| orphan(r, run_id, cutoff)).collect();
+    if !gone.is_empty() {
+        let _ = docker(&[&["rm", "-f", "-v"][..], &gone].concat());
     }
 }
 
@@ -393,7 +414,7 @@ fn exec(c: &str, n: usize, script: &str, shell: &str, wd: &str, env: &EnvFile, d
 #[allow(dead_code)] // called by `lkc ci` (Task 7)
 pub fn run_docker(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, secrets: &Map<String, Value>) -> LegResult {
     let deadline = Instant::now() + Duration::from_secs(leg.timeout_min.min(360) * 60); // GitHub's own cap: 6 h
-    sweep();
+    sweep(run_id);
     let masks = masks(secrets);
     let mut out = planned(leg, &masks);
     if leg.at != Where::Docker {
@@ -403,7 +424,7 @@ pub fn run_docker(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, s
     let c = format!("lkc-ci-{run_id}-{key}");
     let tmp = std::env::temp_dir().join(format!("{c}.env"));
     let _cleanup = Cleanup([format!("label=lkc.ci={run_id}"), format!("label=lkc.ci.leg={key}")]);
-    let labels: Vec<String> = [format!("lkc.ci={run_id}"), format!("lkc.ci.leg={key}"), format!("lkc.ci.started={}", now_secs())].into_iter().flat_map(|l| ["--label".to_string(), l]).collect();
+    let labels: Vec<String> = [format!("lkc.ci={run_id}"), format!("lkc.ci.leg={key}"), format!("lkc.ci.started={}", now_secs()), format!("lkc.ci.pid={}", std::process::id())].into_iter().flat_map(|l| ["--label".to_string(), l]).collect();
     let ready = commit(root, rev).and_then(|(top, sha)| {
         let logs = safe::looka_dir(root, &format!("ci/{}/{key}", &sha[..12]))?; // before any container: a refusal costs nothing
         setup(&top, &sha, leg, &mut out, &c, &labels, &tmp).map(|_| (sha, logs))
@@ -473,6 +494,26 @@ mod tests {
         assert_eq!(file_cmds("=x\n").unwrap_err(), "Invalid format '=x'. Name must not be empty");
         assert_eq!(file_cmds("K<<EOF\nnever closed\n").unwrap_err(), "Invalid value. Matching delimiter not found 'EOF'");
         assert_eq!(file_cmds("").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn only_old_orphans_of_a_gone_process_are_swept() {
+        let dead = {
+            let mut c = std::process::Command::new("true").spawn().unwrap();
+            c.wait().unwrap();
+            c.id().to_string()
+        };
+        let me = std::process::id().to_string();
+        let row = |run: &str, started: u64, pid: &str| format!("c1\t{run}\t{started}\t{pid}");
+        let cut = 10_000;
+        for pid in ["", "x", "0", "-1", dead.as_str()] {
+            assert_eq!(orphan(&row("r1", 1, pid), "r9", cut), Some("c1"), "old, owner {pid:?} is not a live process");
+        }
+        assert_eq!(orphan(&row("r1", 1, &me), "r9", cut), None, "its lkc process still runs");
+        assert_eq!(orphan(&row("r1", 1, "1"), "r9", cut), None, "EPERM (launchd/init) counts as alive");
+        assert_eq!(orphan(&row("r1", cut, &dead), "r9", cut), None, "not over an hour old");
+        assert_eq!(orphan(&row("r1", 1, ""), "r1", cut), None, "the current run's own");
+        assert_eq!(orphan("c1\tr1", "r9", cut), None, "a row it can't read");
     }
 
     #[test]

@@ -107,18 +107,33 @@ fn stale_containers_are_removed() {
         return;
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let start = |label: &str, at: u64| docker(&["run", "-d", "--label", &format!("lkc.ci={label}"), "--label", &format!("lkc.ci.started={at}"), "busybox", "sleep", "600"]);
-    let old = start("old", now - 7200);
-    let young = start(&run_id("young"), now);
+    let start = |label: &str, at: u64, pid: Option<u32>| {
+        let mut a = ["run", "-d", "--label", &format!("lkc.ci={label}"), "--label", &format!("lkc.ci.started={at}")].map(String::from).to_vec();
+        a.extend(pid.map(|p| ["--label".to_string(), format!("lkc.ci.pid={p}")]).into_iter().flatten());
+        a.extend(["busybox", "sleep", "600"].map(String::from));
+        docker(&a.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let dead = {
+        let mut c = Command::new("true").spawn().unwrap();
+        c.wait().unwrap();
+        c.id()
+    };
+    let old = start("old", now - 7200, None);
+    let dead_owner = start("old", now - 7200, Some(dead));
+    let live_owner = start("old", now - 7200, Some(std::process::id()));
+    let young = start(&run_id("young"), now, None);
     let dir = repo("stale");
     let mut leg = leg_of(&dir);
     leg.services.clear();
     leg.steps.truncate(1);
     let r = ci_run::run_docker(&dir, "HEAD", &run_id("stale"), 0, &leg, &Map::new());
     assert_eq!(statuses(&r), ["passed"], "{r:?}");
-    assert_eq!(docker(&["ps", "-aq", "--filter", &format!("id={old}")]), "", "a container started 2 h ago is removed");
-    assert_ne!(docker(&["ps", "-aq", "--filter", &format!("id={young}")]), "", "a recent one is another run's");
-    docker(&["rm", "-f", &young]);
+    let alive = |id: &str| !docker(&["ps", "-aq", "--filter", &format!("id={id}")]).is_empty();
+    assert!(!alive(&old), "2 h old, no owner pid: an orphan");
+    assert!(!alive(&dead_owner), "2 h old, its lkc process is gone");
+    assert!(alive(&live_owner), "2 h old but its lkc process still runs: a long leg");
+    assert!(alive(&young), "a recent one is another run's");
+    docker(&["rm", "-f", &live_owner, &young]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
