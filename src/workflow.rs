@@ -97,6 +97,10 @@ impl Leg {
     }
 }
 
+/// `github.workspace` as a native leg is planned: its temp dir only exists when it runs, and `run_native` puts it in
+/// place of this, in each step's script, shell, `working-directory` and env.
+pub const NATIVE_WS: &str = "/__lkc_native_ws__";
+
 /// The context of a pull request build of `sha`: what `github.*`, `runner.*` and `secrets.*` read in a leg.
 pub fn pr_ctx(sha: &str, repository: &str, head_ref: &str, secrets: Map<String, Value>) -> Ctx {
     let obj = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect::<Map<String, Value>>();
@@ -507,6 +511,9 @@ impl Planner<'_> {
         };
         leg.at = at;
         cx.runner.insert("os".into(), os.into());
+        if at == Where::Native {
+            cx.github.insert("workspace".into(), NATIVE_WS.into());
+        }
         if at != Where::GithubOnly {
             if let Err(reason) = self.plan_steps(&mut leg, job, idx, &cx) {
                 leg.services.clear();

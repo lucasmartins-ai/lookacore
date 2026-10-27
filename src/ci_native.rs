@@ -5,7 +5,7 @@ use crate::ci_run::{self, LegResult};
 use crate::ci_steps::{self, Host};
 use crate::expr;
 use crate::safe;
-use crate::workflow::{self, Leg, Where};
+use crate::workflow::{self, Leg, StepKind, Where};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -128,6 +128,19 @@ fn not_run(mut out: LegResult, why: String) -> LegResult {
     out
 }
 
+/// The leg with its temp workspace `ws` in place of `workflow::NATIVE_WS`.
+fn in_workspace(leg: &Leg, ws: &str) -> Leg {
+    let at = |s: &str| s.replace(workflow::NATIVE_WS, ws);
+    let mut leg = leg.clone();
+    for s in &mut leg.steps {
+        if let StepKind::Run { script, shell, wd, env } = &mut s.kind {
+            (*script, *shell, *wd) = (at(script), at(shell), wd.as_deref().map(at));
+            env.values_mut().for_each(|v| *v = Value::from(at(&expr::text(v))));
+        }
+    }
+    leg
+}
+
 /// Runs a planned `Native` leg on this host, in a temp dir that gets the commit with `git archive | tar -x`; any other
 /// leg comes back as planned. Same `idx` and `secrets` as `run_docker`, which it mirrors.
 pub fn run_native(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, secrets: &Map<String, Value>) -> LegResult {
@@ -153,7 +166,7 @@ pub fn run_native(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, s
         Err(e) => return not_run(out, ci_run::mask(&e, &masks)),
     };
     let mut out = out;
-    ci_steps::run(&host, leg, &mut out, &sha, &logs, &key, &masks);
+    ci_steps::run(&host, &in_workspace(leg, &host.ws), &mut out, &sha, &logs, &key, &masks);
     out
 }
 

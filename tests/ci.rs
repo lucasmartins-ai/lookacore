@@ -429,3 +429,36 @@ fn json_report_shape_is_pinned() {
     assert!(lines[1].contains("greet ***") && lines[1].contains("exit 4") && lines[1].contains(":6"), "{human}");
     done(&dir, &home);
 }
+
+/// Commits `files` (path, content) on top of `dir`'s HEAD.
+fn commit_files(dir: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(path), text).unwrap();
+        git(dir, &["add", path]);
+    }
+    git(dir, &["commit", "-q", "-m", "files"]);
+}
+
+fn native_only() -> bool {
+    let mac = cfg!(target_os = "macos");
+    if !mac {
+        println!("skipped: native legs run on a macOS host only");
+    }
+    mac
+}
+
+#[test]
+fn github_workspace_on_a_native_leg_is_its_temp_dir() {
+    if !native_only() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  ws:\n    runs-on: macos-latest\n    steps:\n      - run: test -f marker\n        working-directory: ${{ github.workspace }}/sub\n      - run: echo \"${{ github.workspace }}\"\n";
+    let (dir, home) = wf_repo("ws", wf);
+    commit_files(&dir, &[("sub/marker", "")]);
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    assert_eq!((code, &v["legs"][0]["steps"][0]["status"]), (0, &json!("passed")), "{v}");
+    let log = std::fs::read_to_string(dir.join(v["legs"][0]["steps"][1]["log"].as_str().unwrap())).unwrap();
+    assert!(log.contains("/lkc-ci-") && log.trim_end().ends_with("/work"), "the leg's temp workspace: {log}");
+    done(&dir, &home);
+}
