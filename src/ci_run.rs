@@ -238,8 +238,9 @@ fn image(leg: &Leg, top: &Path, sha: &str) -> Result<String, String> {
     Ok(tag)
 }
 
-/// The commit's files in `dir`, as `actions/checkout` leaves them (never the working tree): read into a throwaway
-/// index, then checked out of it. `git archive` would apply `export-ignore` and `export-subst`; a checkout doesn't.
+/// The commit in `dir` as `actions/checkout` leaves it with its default `fetch-depth: 1` (never the working tree). The
+/// files are read into a throwaway index and checked out of it (`git archive` would apply `export-ignore` and
+/// `export-subst`; a checkout doesn't); then `dir/.git` gets the commit (`clone_one`).
 pub fn checkout(top: &Path, sha: &str, dir: &Path) -> Result<(), String> {
     let mut index = dir.as_os_str().to_owned();
     index.push(".index");
@@ -252,7 +253,34 @@ pub fn checkout(top: &Path, sha: &str, dir: &Path) -> Result<(), String> {
     };
     let done = git(&["read-tree".as_ref(), sha.as_ref()]).and_then(|_| git(&["checkout-index".as_ref(), "-a".as_ref(), &prefix]));
     let _ = std::fs::remove_file(&index);
-    done
+    done.and_then(|_| clone_one(top, sha, dir))
+}
+
+/// `dir/.git`, a shallow repo of the one commit: HEAD detached at it, an index that matches the files already in `dir`,
+/// and `origin` the GitHub URL `github.repository` comes from (none without one). The commit is fetched from `top`,
+/// whose upload-pack hands over a commit no ref points at only when told to; `top` gets no object, ref or config. No
+/// alternates: the container can't see `top`, and a native workspace must not need it afterwards.
+fn clone_one(top: &Path, sha: &str, dir: &Path) -> Result<(), String> {
+    let git = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.args(["-c", "core.hooksPath=/dev/null", "-C"]).arg(dir).args(args); // the user's hooks are not this repo's
+        // lkc may run from a git hook, whose GIT_DIR or GIT_INDEX_FILE would aim these at the source repo
+        for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("GIT_")) {
+            c.env_remove(k);
+        }
+        let o = c.output().map_err(|e| format!("git: {e}"))?;
+        if o.status.success() { Ok(()) } else { Err(format!("git {}: {}", args[0], why(&o.stderr))) }
+    };
+    git(&["init", "-q"])?;
+    git(&["fetch", "-q", "--depth=1", "--no-tags", "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack", &top.to_string_lossy(), sha])?;
+    git(&["update-ref", "--no-deref", "HEAD", sha])?;
+    git(&["read-tree", "HEAD"])?;
+    git(&["update-index", "-q", "--refresh"])?;
+    let origin = workflow::git_line(top, &["config", "--get", "remote.origin.url"]).unwrap_or_default();
+    match workflow::repo_slug(&origin) {
+        slug if origin.contains("github.com") && !slug.is_empty() => git(&["remote", "add", "origin", &format!("https://github.com/{slug}")]),
+        _ => Ok(()),
+    }
 }
 
 /// `tar -c | docker exec -i <c> tar -x` from `dir` into `/work`: the files root's and without macOS metadata (`._*`
@@ -451,6 +479,56 @@ mod tests {
         assert_eq!(leg_key(".github/workflows/ci.yml", "test-ubuntu-latest-22", 0), "ci-test-ubuntu-latest-22");
         assert_eq!(leg_key(".github/workflows/ci.yml", "t-../../x y", 3), "ci-t-.._.._x_y");
         assert_eq!(leg_key("", "", 3), "-");
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let o = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// What `checkout` must not change in the source repo: its refs, objects, config and shallow file.
+    fn source_state(src: &Path) -> String {
+        let shallow = src.join(".git/shallow").exists();
+        [git(src, &["for-each-ref"]), git(src, &["count-objects", "-v"]), git(src, &["config", "--local", "--list"]), format!("shallow={shallow}")].join("\n")
+    }
+
+    /// The workspace is a git repo as `actions/checkout` leaves it with `fetch-depth: 1`, here at a commit that is no
+    /// branch's tip: shallow, the one commit, HEAD at it, the origin its GitHub URL, a clean status.
+    #[test]
+    fn checkout_leaves_a_shallow_clone_of_the_commit() {
+        let base = std::env::temp_dir().join(format!("lkc-checkout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q"]);
+        git(&src, &["remote", "add", "origin", "git@github.com:acme/app.git"]);
+        for (f, text) in [("a.txt", "a\n"), ("dir/b.txt", "b\n"), ("c.txt", "c\n")] {
+            std::fs::create_dir_all(src.join(f).parent().unwrap()).unwrap();
+            std::fs::write(src.join(f), text).unwrap();
+            git(&src, &["add", "."]);
+            git(&src, &["commit", "-q", "-m", f]);
+        }
+        let sha = git(&src, &["rev-parse", "HEAD~1"]);
+        let before = source_state(&src);
+        let ws = base.join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        checkout(&src, &sha, &ws).unwrap();
+        assert_eq!(git(&ws, &["rev-parse", "HEAD"]), sha);
+        assert_eq!(git(&ws, &["rev-parse", "--is-shallow-repository"]), "true");
+        let types = git(&ws, &["cat-file", "--batch-all-objects", "--batch-check=%(objecttype)"]);
+        assert_eq!(types.lines().filter(|t| *t == "commit").count(), 1, "exactly the one commit");
+        assert_eq!(git(&ws, &["log", "-1", "--format=%H", "--", "dir/b.txt"]), sha);
+        assert_eq!(git(&ws, &["remote", "get-url", "origin"]), "https://github.com/acme/app");
+        assert_eq!(git(&ws, &["status", "--porcelain"]), "", "the index matches the files");
+        assert!(!ws.join("c.txt").exists() && !ws.join(".git/objects/info/alternates").exists());
+        assert_eq!(source_state(&src), before, "the source repo is untouched");
+        git(&src, &["remote", "set-url", "origin", "/some/local/path"]);
+        let ws2 = base.join("ws2");
+        std::fs::create_dir(&ws2).unwrap();
+        checkout(&src, &sha, &ws2).unwrap();
+        assert_eq!(git(&ws2, &["remote"]), "", "no GitHub origin: none");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

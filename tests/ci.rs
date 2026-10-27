@@ -487,6 +487,29 @@ fn export_ignore_does_not_thin_the_workspace() {
     done(&dir, &home);
 }
 
+/// On both kinds of leg the workspace is a git repo, as `actions/checkout` leaves it with `fetch-depth: 1`: shallow,
+/// HEAD at the commit (here no branch's tip), `git log -- <path>` works, origin the GitHub URL.
+#[test]
+fn the_workspace_is_a_shallow_clone_on_every_leg() {
+    if !docker_up() {
+        return;
+    }
+    let check = "      - run: |\n          test \"$(git rev-parse HEAD)\" = \"$GITHUB_SHA\"\n          test \"$(git rev-parse --is-shallow-repository)\" = true\n          git log -1 --format=%cI -- 'dir/b.txt' | grep -q T\n          test \"$(git remote get-url origin)\" = https://github.com/acme/gitws\n          test -z \"$(git status --porcelain)\"\n";
+    let job = |name: &str, os: &str| format!("  {name}:\n    runs-on: {os}\n    steps:\n{check}");
+    let wf = ["on: pull_request\njobs:\n".to_string(), job("linux", "ubuntu-latest"), job("mac", "macos-latest")].concat();
+    let (dir, home) = wf_repo("gitws", &wf);
+    commit_files(&dir, &[("dir/b.txt", "b\n")]);
+    commit_files(&dir, &[("c.txt", "c\n")]);
+    let (code, out) = lkc_ci(&dir, &home, &["--json", "--rev", "HEAD~1"], &[]);
+    let v: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    let status = |i: usize| (&v["legs"][i]["where"], &v["legs"][i]["steps"][0]["status"]);
+    assert_eq!(status(0), (&json!("docker"), &json!("passed")), "{v}");
+    if cfg!(target_os = "macos") {
+        assert_eq!((code, status(1)), (0, (&json!("native"), &json!("passed"))), "{v}");
+    }
+    done(&dir, &home);
+}
+
 /// On a native leg a setup action can't install anything: the host's toolchain must be the one it pins.
 #[test]
 fn setup_actions_check_the_host_toolchain_on_native_legs() {
