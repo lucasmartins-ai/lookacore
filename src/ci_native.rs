@@ -15,7 +15,6 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Serialize)]
@@ -93,7 +92,8 @@ fn sweep_tmp() {
 /// `$RUNNER_TEMP`. Every step joins the process group of `leader`, an idle `cat` this leg owns, so what a step leaves
 /// running (`npm start &`) lives on into the next steps, as on a runner, and is killed with the group when the leg ends.
 /// Dropping it removes the dir.
-// ponytail: a step that calls setsid escapes the group; GitHub's runner kills by process tree, add that if it bites
+// ponytail: a step that calls setsid leaves the group: at the deadline it is killed itself, but what it started
+// outlives the leg; GitHub's runner kills by process tree, add that if it bites
 struct TempDir {
     dir: PathBuf,
     ws: String,
@@ -164,15 +164,17 @@ impl Host for TempDir {
         kept(&mut cmd).args(argv).current_dir(wd).envs(runner).envs(env).stdin(Stdio::null());
         cmd.stdout(log.try_clone().map_err(|e| format!("{out}: {e}"))?).stderr(log).process_group(self.leader.id() as i32);
         let mut child = cmd.spawn().map_err(|e| format!("{prog} in {wd}: {e}"))?;
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(child.wait());
-        });
-        let (status, timed_out) = match rx.recv_timeout(self.deadline.saturating_duration_since(Instant::now())) {
-            Ok(s) => (s, false),
-            Err(_) => {
-                kill_group(self.leader.id()); // the leg ends here: its leader goes too
-                (rx.recv().map_err(|e| e.to_string())?, true)
+        // ponytail: polls every 10 ms; holding the child unreaped is what makes the kill below safe from pid reuse
+        let (status, timed_out) = loop {
+            match child.try_wait() {
+                Ok(None) if Instant::now() >= self.deadline => {
+                    kill_group(self.leader.id()); // the leg ends here: its leader goes too
+                    let _ = child.kill(); // and a step that left the group (setsid), or this would wait for it
+                    break (child.wait(), true);
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(Some(s)) => break (Ok(s), false),
+                Err(e) => break (Err(e), false),
             }
         };
         let code = status.map_err(|e| format!("{prog}: {e}"))?.code();
@@ -484,6 +486,18 @@ mod tests {
         let mut leg = workflow::legs(".github/workflows/ci.yml", src, &[], &workflow::pr_ctx("abc", "acme/app", "f", Map::new())).remove(0);
         assert_eq!(check_toolchains(&mut leg, "."), 1, "the steps after it are not run");
         assert_eq!(leg.steps[0].kind, StepKind::Skip("host java version unknown".into()));
+    }
+
+    /// A step that leaves the leg's process group (setsid) is still stopped at the deadline, not waited for.
+    #[test]
+    fn a_step_that_leaves_the_process_group_still_ends_at_the_deadline() {
+        let dir = std::env::temp_dir().join(format!("lkc-ci-{}-setsid", std::process::id()));
+        let host = TempDir::new(dir, Instant::now() + Duration::from_secs(1)).unwrap();
+        let t = Instant::now();
+        // perl: macOS has no setsid(1)
+        let (code, _, timed_out) = host.exec(1, "exec perl -MPOSIX -e 'POSIX::setsid(); sleep 20'", "bash -e {0}", &host.ws, &BTreeMap::new()).unwrap();
+        assert!(timed_out && code.is_none(), "{code:?} {timed_out}");
+        assert!(t.elapsed() < Duration::from_secs(10), "waited for the step past the deadline: {:?}", t.elapsed());
     }
 
     #[test]
