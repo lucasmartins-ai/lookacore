@@ -1,0 +1,20 @@
+name: CI
+on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: pw
+        options: --health-cmd "pg_isready -h localhost"
+    steps:
+      - run: echo FOO=bar >> "$GITHUB_ENV"
+      - run: test "$FOO" = bar
+      - run: bash -c 'echo > /dev/tcp/localhost/5432'
+      - run: test ! -e .env
+      - run: exit 3
+        continue-on-error: true
+      - run: no-such-command
+      - run: echo after

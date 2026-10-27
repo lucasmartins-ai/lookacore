@@ -1,7 +1,6 @@
 //! The planning layer of `lkc ci`: from a workflow's text at a commit, which legs exist (a job, or one entry
 //! of its matrix), where each runs, which image it uses and what each of its steps does. Pure apart from
 //! `plan`, which reads git; nothing here runs a step. The executor consumes the `Leg`s.
-#![allow(dead_code)] // consumed by `lkc ci` (the executor); drop this when it lands
 
 use crate::expr::{self, Ctx};
 use crate::yaml;
@@ -179,6 +178,7 @@ fn matrix_keys(ls: &[Ln], job: usize) -> Vec<String> {
 }
 
 /// The 1-based line of every `- ` step of `job` (`<job>:` one level under `jobs:`, then `steps:` in it).
+#[allow(dead_code)] // Task 5's interface; only its tests call it so far
 pub fn step_lines(src: &str, job: &str) -> Vec<usize> {
     let ls = scan(src);
     jobs_at(&ls).into_iter().find(|(n, _)| n == job).map_or(vec![], |(_, i)| steps_at(&ls, i))
@@ -327,7 +327,8 @@ fn health(options: &str) -> Option<String> {
     }
 }
 
-fn services(job: &Value, cx: &Ctx) -> Result<Vec<Service>, String> {
+/// Missing secrets in a service's `env` are noted in `warn`, the leg's env warnings, which every `Run` step carries.
+fn services(job: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Result<Vec<Service>, String> {
     job["services"]
         .as_object()
         .into_iter()
@@ -336,7 +337,7 @@ fn services(job: &Value, cx: &Ctx) -> Result<Vec<Service>, String> {
             Ok(Service {
                 name: name.clone(),
                 image: ex(expr::interpolate(&expr::text(&s["image"]), cx))?,
-                env: env_of(&s["env"], &Map::new(), cx, &mut vec![])?,
+                env: env_of(&s["env"], &Map::new(), cx, warn)?,
                 health: health(&expr::text(&s["options"])),
             })
         })
@@ -522,7 +523,7 @@ impl Planner<'_> {
         let wf_env = env_of(&self.wf["env"], &Map::new(), cx, &mut env_warn)?;
         let env = env_of(&job["env"], &wf_env, cx, &mut env_warn)?;
         let docker = leg.at == Where::Docker;
-        let services = if docker { services(job, cx)? } else { vec![] };
+        let services = if docker { services(job, cx, &mut env_warn)? } else { vec![] };
         let dflt = |k: &str| job["defaults"]["run"][k].as_str().or_else(|| self.wf["defaults"]["run"][k].as_str());
         let sc = Scope { cx, env: &env, warn: &env_warn, shell: dflt("shell"), wd: dflt("working-directory") };
         let lines = idx.map(|i| steps_at(&self.ls, i)).unwrap_or_default();
@@ -583,7 +584,7 @@ pub fn legs(workflow: &str, src: &str, dockerfiles: &[String], ctx: &Ctx) -> Vec
 
 // ---- reading a rev ----
 
-fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let o = Command::new("git").arg("-C").arg(root).args(args).output().map_err(|e| format!("git: {e}"))?;
     if o.status.success() {
         Ok(o.stdout)
@@ -592,7 +593,7 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     }
 }
 
-fn git_line(root: &Path, args: &[&str]) -> Result<String, String> {
+pub fn git_line(root: &Path, args: &[&str]) -> Result<String, String> {
     git(root, args).map(|o| String::from_utf8_lossy(&o).trim().to_string())
 }
 
@@ -615,6 +616,7 @@ fn repo_slug(url: &str) -> String {
 
 /// Plans every workflow under `.github/workflows` as it is at `rev`, read with `git ls-tree` and `git show`, never
 /// from the working tree: the uncommitted edits are not what a push sends.
+#[allow(dead_code)] // called by `lkc ci` (Task 7)
 pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>) -> Result<Vec<Leg>, String> {
     if rev.is_empty() || rev.starts_with('-') {
         return Err(format!("{rev}: not a revision"));
@@ -793,6 +795,14 @@ mod tests {
         let l = plan_of("name: CI\non: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      TOK: ${{ secrets.JOBTOK }}\n    steps:\n      - run: a\n      - uses: foo/bar@v1\n      - run: b\n");
         let w: Vec<_> = l[0].steps.iter().map(|s| s.warnings.clone()).collect();
         assert_eq!(w, [vec!["secret JOBTOK was empty"], vec![], vec!["secret JOBTOK was empty"]], "job env reaches every run step");
+    }
+
+    #[test]
+    fn missing_secrets_in_a_service_env_warn_on_run_steps() {
+        let l = plan_of("on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    services:\n      db:\n        image: postgres:16\n        env:\n          POSTGRES_PASSWORD: ${{ secrets.DBPW }}\n    steps:\n      - run: a\n      - uses: foo/bar@v1\n");
+        assert_eq!(l[0].services[0].env["POSTGRES_PASSWORD"], "");
+        let w: Vec<_> = l[0].steps.iter().map(|s| s.warnings.clone()).collect();
+        assert_eq!(w, [vec!["secret DBPW was empty"], vec![]]);
     }
 
     fn with_matrix(extra: &str) -> String {

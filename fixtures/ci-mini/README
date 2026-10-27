@@ -1,0 +1,3 @@
+# ci-mini
+
+The smallest repo `lkc ci` runs in Docker: a postgres service and seven steps with known outcomes.

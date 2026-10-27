@@ -1,7 +1,6 @@
 //! The `${{ }}` subset `lkc ci` can evaluate locally: literals, `github`/`env`/`matrix`/`runner`/`secrets`
 //! paths, `== != && || !`, parentheses and `startsWith`/`contains`/`fromJSON`. Everything else is an `Err` that
 //! names the unsupported part, so the caller can leave that job or step out and say why.
-#![allow(dead_code)] // consumed by `lkc ci` (the executor); drop this when it lands
 
 use serde_json::{Map, Value};
 
@@ -246,7 +245,10 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
         "secrets" => (&ctx.secrets, None),
         _ => return Err(p.to_string()),
     };
-    let Some(first) = segs.next() else { return Ok(Value::Object(map.clone())) };
+    let Some(first) = segs.next() else {
+        // the whole of `secrets` would print every secret, and `github`/`runner` hold fields lkc doesn't provide
+        return if known.is_none() && head != "secrets" { Ok(Value::Object(map.clone())) } else { Err(p.to_string()) };
+    };
     if known.is_some_and(|k| !k.iter().any(|n| n.eq_ignore_ascii_case(first))) {
         return Err(p.to_string());
     }
@@ -437,6 +439,16 @@ mod tests {
         for p in ["env.NOPE", "matrix.nope", "secrets.NOPE"] {
             assert_eq!(eval(p, &c).unwrap(), json!(null), "{p}");
         }
+    }
+
+    #[test]
+    fn a_whole_secrets_github_or_runner_context_is_unsupported() {
+        let c = ctx();
+        for p in ["secrets", "github", "runner", "SECRETS"] {
+            assert_eq!(eval(p, &c).unwrap_err(), p);
+        }
+        assert_eq!(interpolate("x ${{ secrets }}", &c).unwrap_err(), "secrets", "never the whole map");
+        assert_eq!(eval("matrix", &c).unwrap(), json!({"os": "ubuntu-latest"}), "env and matrix still read whole");
     }
 
     #[test]
