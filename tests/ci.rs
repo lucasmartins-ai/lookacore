@@ -298,7 +298,7 @@ fn timeout_fails_the_running_step() {
     assert!(r.steps[0].duration_ms < 20_000, "sleep 30 was cut short: {r:?}");
     assert_eq!((r.at.as_str(), r.reason.as_deref()), ("docker", Some("timeout")));
     assert_eq!(statuses(&r), ["failed", "not-run"]);
-    assert_eq!(r.steps[0].reason.as_deref(), Some("timeout"));
+    assert_eq!((r.steps[0].reason.as_deref(), r.steps[0].timed_out, r.steps[1].timed_out), (Some("timeout"), true, false));
     assert_eq!(left_over(&id), "");
     let _ = std::fs::remove_dir_all(&dir);
 }

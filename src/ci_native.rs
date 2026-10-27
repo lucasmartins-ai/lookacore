@@ -1,7 +1,7 @@
 //! `lkc ci`: every leg of the repo's pull_request workflows at a rev, Linux ones in Docker (`ci_run`), macOS ones on
 //! this host in a temp dir, at most 2 at a time in `needs:` order; then one verdict as an exit code.
 
-use crate::ci_run::{self, LegResult};
+use crate::ci_run::{self, LegResult, StepResult};
 use crate::ci_steps::{self, Host};
 use crate::expr;
 use crate::safe;
@@ -363,9 +363,15 @@ fn local(l: &LegResult) -> bool {
     matches!(l.at.as_str(), "docker" | "native")
 }
 
-/// A step failed and the leg did not continue past it.
+/// A step that fails the leg: it failed and the leg did not continue past it, or it timed out, which GitHub fails
+/// whatever continue-on-error says. The exit code, the render and the jobs that need the leg all go by it.
+fn hard(s: &StepResult) -> bool {
+    s.status == "failed" && (!s.continue_on_error || s.timed_out)
+}
+
+/// A step of the leg failed it (`hard`).
 fn failed(l: &LegResult) -> bool {
-    l.steps.iter().any(|s| s.status == "failed" && !s.continue_on_error)
+    l.steps.iter().any(hard)
 }
 
 /// Why a leg can't start: a job it `needs` failed, or has no leg that passed here (not run, github-only, or not planned:
@@ -445,7 +451,7 @@ fn legs(root: &Path, rev: &str, report: &mut Report) -> Result<Vec<LegResult>, S
 /// to GitHub count for nothing either way.
 fn verdict(r: &Report) -> i32 {
     let steps = || r.legs.iter().flat_map(|l| &l.steps);
-    let hard: Vec<_> = steps().filter(|s| s.status == "failed" && (!s.continue_on_error || s.reason.as_deref() == Some("timeout"))).collect();
+    let hard: Vec<_> = steps().filter(|s| hard(s)).collect();
     let unverified = |l: &LegResult| l.steps.iter().enumerate().any(|(i, s)| s.status == "skipped" || (s.status == "not-run" && !ci_steps::after_failure(&l.steps[..i])));
     if r.error.is_some() {
         2
@@ -503,7 +509,7 @@ mod tests {
     use crate::ci_run::StepResult;
 
     fn leg(at: &str, steps: &[(&str, Option<i32>, bool)]) -> LegResult {
-        let steps = steps.iter().map(|&(status, exit_code, continue_on_error)| StepResult { name: "s".into(), line: 1, status: status.into(), exit_code, continue_on_error, reason: None, duration_ms: 0, log: None, warnings: vec![] }).collect();
+        let steps = steps.iter().map(|&(status, exit_code, continue_on_error)| StepResult { name: "s".into(), line: 1, status: status.into(), exit_code, continue_on_error, reason: None, duration_ms: 0, log: None, warnings: vec![], timed_out: false }).collect();
         LegResult { workflow: "w".into(), job: "j".into(), job_line: 1, matrix: Map::new(), at: at.into(), image: None, reason: None, steps }
     }
 
@@ -585,7 +591,19 @@ mod tests {
     #[test]
     fn a_timeout_fails_even_under_continue_on_error() {
         let mut l = leg("native", &[("failed", None, true), ("not-run", None, true)]);
-        l.steps[0].reason = Some("timeout".into());
+        (l.steps[0].reason, l.steps[0].timed_out) = (Some("timeout".into()), true);
         assert_eq!(verdict(&Report { rev: "x".into(), duration_ms: 0, legs: vec![l], error: None, notes: vec![] }), 1);
+    }
+
+    /// lkc's own flag says a step timed out, not its reason: that is masked, and a secret such as `time` turns it into
+    /// `***out`. A timed-out step fails its leg for the render and the jobs that need it too, continue-on-error or not,
+    /// as it fails the exit code.
+    #[test]
+    fn a_timed_out_step_fails_its_leg_whatever_its_reason_says() {
+        let mut l = leg("native", &[("failed", None, true), ("not-run", None, true)]);
+        (l.steps[0].reason, l.steps[0].timed_out) = (Some("***out".into()), true);
+        assert_eq!(verdict(&Report { rev: "x".into(), duration_ms: 0, legs: vec![l.clone()], error: None, notes: vec![] }), 1);
+        assert!(failed(&l), "the render and the jobs that need it see the failure");
+        assert!(!failed(&leg("native", &[("failed", Some(3), true)])), "a continue-on-error failure that exited does not fail the leg");
     }
 }

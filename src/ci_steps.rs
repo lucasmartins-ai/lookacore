@@ -159,7 +159,7 @@ pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Pa
                 false
             }
             Ok((code, bytes, timeout)) => {
-                (r.exit_code, timed_out) = (code, timeout);
+                (r.exit_code, timed_out, r.timed_out) = (code, timeout, timeout);
                 match safe::write(&logs.join(format!("{n}.log")), mask(&String::from_utf8_lossy(&bytes), masks).as_bytes()) {
                     Ok(()) => r.log = Some(format!(".looka/ci/{}/{key}/{n}.log", &sha[..12])),
                     Err(e) => r.reason = Some(e),

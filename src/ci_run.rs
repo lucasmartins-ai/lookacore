@@ -30,6 +30,9 @@ pub struct StepResult {
     /// `.looka/ci/<sha12>/<key>/<n>.log`, from the root
     pub log: Option<String>,
     pub warnings: Vec<String>,
+    /// the leg's deadline stopped it: lkc's own flag, as `reason` is masked and a secret could hide the word
+    #[serde(skip)]
+    pub timed_out: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -239,7 +242,7 @@ pub fn planned(leg: &Leg, masks: &[String]) -> LegResult {
                 _ => None,
             };
             let status = if skip.is_some() { "skipped" } else { "not-run" };
-            StepResult { name: mask(&s.name, masks), line: s.line, status: status.into(), exit_code: None, continue_on_error: s.continue_on_error || leg.continue_on_error, reason: skip, duration_ms: 0, log: None, warnings: s.warnings.clone() }
+            StepResult { name: mask(&s.name, masks), line: s.line, status: status.into(), exit_code: None, continue_on_error: s.continue_on_error || leg.continue_on_error, reason: skip, duration_ms: 0, log: None, warnings: s.warnings.clone(), timed_out: false }
         })
         .collect();
     LegResult { workflow: leg.workflow.clone(), job: leg.job.clone(), job_line: leg.job_line, matrix: leg.matrix.clone(), at: where_str(leg.at).into(), image: leg.image.clone(), reason: leg.reason.as_deref().map(|r| mask(r, masks)), steps }
