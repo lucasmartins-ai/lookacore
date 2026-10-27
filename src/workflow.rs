@@ -77,6 +77,9 @@ pub struct Leg {
     /// the `github` context it was planned in, where a step's `GITHUB_REPOSITORY`, `GITHUB_HEAD_REF` and
     /// `GITHUB_BASE_REF` come from
     pub github: Map<String, Value>,
+    /// the job's own `continue-on-error`: a failed step still ends the leg, as GitHub ends the job, but is reported
+    /// continue-on-error, so it fails nothing
+    pub continue_on_error: bool,
 }
 
 impl Leg {
@@ -97,6 +100,7 @@ impl Leg {
             timeout_min: 15,
             needs: vec![],
             github: Map::new(),
+            continue_on_error: false,
         }
     }
 
@@ -573,10 +577,8 @@ impl Planner<'_> {
                 return leg.not_run(reason);
             }
         }
-        // the job's own `continue-on-error` (`${{ matrix.experimental }}`): a failure in this leg doesn't fail the run
-        if job["continue-on-error"].as_str().is_some_and(|c| expr::interpolate(c, &cx).is_ok_and(|v| v.trim() == "true")) {
-            leg.steps.iter_mut().for_each(|s| s.continue_on_error = true);
-        }
+        // the job's own `continue-on-error`, per leg (`${{ matrix.experimental }}`)
+        leg.continue_on_error = job["continue-on-error"].as_str().is_some_and(|c| expr::interpolate(c, &cx).is_ok_and(|v| v.trim() == "true"));
         leg
     }
 
@@ -968,18 +970,18 @@ mod tests {
         assert_eq!(l.iter().map(|l| (l.job.as_str(), l.at, l.reason.as_deref())).collect::<Vec<_>>(), [("flow", Where::NotRun, Some("unsupported-yaml")), ("ok", Where::Docker, None)]);
     }
 
-    /// A job's `continue-on-error`, read per leg (matrix included), covers each step of the leg: a failure there does
-    /// not fail the run, as on GitHub.
+    /// A job's `continue-on-error` is read per leg, matrix included, and is the leg's: its steps keep their own, so a
+    /// failure still ends the leg.
     #[test]
-    fn job_continue_on_error_covers_every_step_of_its_legs() {
+    fn job_continue_on_error_is_read_per_leg() {
         let l = plan_of("on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    continue-on-error: ${{ matrix.experimental }}\n    strategy:\n      matrix:\n        node: [20]\n        experimental: [false]\n        include:\n          - node: 22\n            experimental: true\n    steps:\n      - run: a\n      - run: b\n  plain:\n    runs-on: ubuntu-latest\n    continue-on-error: true\n    steps:\n      - run: c\n");
         let coe = |job: &str, node: Option<&str>| {
             let leg = l.iter().find(|l| l.job == job && l.matrix.get("node").and_then(Value::as_str) == node).unwrap_or_else(|| panic!("{job} {node:?}: {l:?}"));
-            leg.steps.iter().map(|s| s.continue_on_error).collect::<Vec<_>>()
+            (leg.continue_on_error, leg.steps.iter().map(|s| s.continue_on_error).collect::<Vec<_>>())
         };
-        assert_eq!(coe("t", Some("20")), [false, false]);
-        assert_eq!(coe("t", Some("22")), [true, true]);
-        assert_eq!(coe("plain", None), [true]);
+        assert_eq!(coe("t", Some("20")), (false, vec![false, false]));
+        assert_eq!(coe("t", Some("22")), (true, vec![false, false]));
+        assert_eq!(coe("plain", None), (true, vec![false]));
     }
 
     fn with_matrix(extra: &str) -> String {

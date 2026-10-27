@@ -716,6 +716,24 @@ fn a_native_step_can_set_its_global_git_config() {
     done(&dir, &home);
 }
 
+/// A job's `continue-on-error` stops the leg at its first failure, as GitHub stops the job, and only keeps that failure
+/// out of the exit code: the steps after it don't run on this host. Reported `continueOnError`, the failure leaves the
+/// rest of the leg not run, so not verified (2).
+#[test]
+fn a_job_continue_on_error_stops_at_the_first_failure() {
+    if !native_only() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  mac:\n    runs-on: macos-latest\n    continue-on-error: true\n    steps:\n      - run: exit 3\n      - run: touch \"$HOME/ran\"\n";
+    let (dir, home) = wf_repo("jobcoe", wf);
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    let s = &v["legs"][0]["steps"];
+    assert_eq!((&s[0]["status"], &s[0]["exitCode"], &s[0]["continueOnError"], &s[1]["status"]), (&json!("failed"), &json!(3), &json!(true), &json!("not-run")), "{v}");
+    assert!(!home.join("ran").exists(), "a step after the failure ran on this host");
+    assert_eq!(code, 2, "{v}");
+    done(&dir, &home);
+}
+
 /// Names in `tmp` that start `lkc-ci-<pid>-`: what run `pid` left there.
 fn left_by(tmp: &Path, pid: u32) -> Vec<String> {
     let prefix = format!("lkc-ci-{pid}-");

@@ -227,7 +227,8 @@ impl Drop for EnvFile {
     }
 }
 
-/// The leg as planned, nothing run: each step `not-run`, or `skipped` with the planner's reason.
+/// The leg as planned, nothing run: each step `not-run`, or `skipped` with the planner's reason. A step is reported
+/// continue-on-error when it or its job is.
 pub fn planned(leg: &Leg, masks: &[String]) -> LegResult {
     let steps = leg
         .steps
@@ -238,7 +239,7 @@ pub fn planned(leg: &Leg, masks: &[String]) -> LegResult {
                 _ => None,
             };
             let status = if skip.is_some() { "skipped" } else { "not-run" };
-            StepResult { name: mask(&s.name, masks), line: s.line, status: status.into(), exit_code: None, continue_on_error: s.continue_on_error, reason: skip, duration_ms: 0, log: None, warnings: s.warnings.clone() }
+            StepResult { name: mask(&s.name, masks), line: s.line, status: status.into(), exit_code: None, continue_on_error: s.continue_on_error || leg.continue_on_error, reason: skip, duration_ms: 0, log: None, warnings: s.warnings.clone() }
         })
         .collect();
     LegResult { workflow: leg.workflow.clone(), job: leg.job.clone(), job_line: leg.job_line, matrix: leg.matrix.clone(), at: where_str(leg.at).into(), image: leg.image.clone(), reason: leg.reason.as_deref().map(|r| mask(r, masks)), steps }
