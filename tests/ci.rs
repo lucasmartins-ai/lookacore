@@ -73,7 +73,7 @@ fn run_id(name: &str) -> String {
 
 fn run(name: &str, steps: &[&str], env: &[(&str, &str)]) -> Step {
     let env = env.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-    Step { name: name.into(), id: None, line: 1, kind: StepKind::Run { script: steps.join("\n"), shell: "bash -e {0}".into(), wd: None, env }, continue_on_error: false, warnings: vec![], setup: None }
+    Step { name: name.into(), id: None, env_keys: vec![], line: 1, kind: StepKind::Run { script: steps.join("\n"), shell: "bash -e {0}".into(), wd: None, env }, continue_on_error: false, warnings: vec![], setup: None }
 }
 
 fn statuses(r: &ci_run::LegResult) -> Vec<&str> {
@@ -830,6 +830,28 @@ fn steps_get_the_runner_files_temp_dir_and_refs() {
     let (dir, home) = wf_repo("runnerenv", &wf);
     git(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"]); // the base: never assumed
     all_pass(&dir, &home, "HEAD", &[]);
+    done(&dir, &home);
+}
+
+/// A step's own `env:` comes last in its process env, after what `$GITHUB_ENV` carried, as on GitHub; a step without
+/// one still gets the carried value. On every kind of leg this host runs.
+#[test]
+fn a_steps_own_env_beats_github_env() {
+    let steps = "    steps:\n      - run: echo FOO=y >> \"$GITHUB_ENV\"\n      - env:\n          FOO: x\n        run: test \"$FOO\" = x\n      - run: test \"$FOO\" = y\n";
+    let mut jobs = vec![];
+    if docker_up() {
+        jobs.push(format!("  linux:\n    runs-on: ubuntu-latest\n{steps}"));
+    }
+    if cfg!(target_os = "macos") {
+        jobs.push(format!("  mac:\n    runs-on: macos-latest\n{steps}"));
+    }
+    if jobs.is_empty() {
+        return println!("skipped: neither Docker nor a macOS host");
+    }
+    let (dir, home) = wf_repo("ownenv", &format!("on: pull_request\njobs:\n{}", jobs.concat()));
+    let (code, v) = ci_json(&dir, &home, &[]);
+    let statuses: Vec<Vec<Value>> = v["legs"].as_array().unwrap().iter().map(|l| l["steps"].as_array().unwrap().iter().map(|s| s["status"].clone()).collect()).collect();
+    assert_eq!((code, statuses), (0, vec![vec![json!("passed"); 3]; jobs.len()]), "{v}");
     done(&dir, &home);
 }
 

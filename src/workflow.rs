@@ -47,6 +47,8 @@ pub struct Step {
     pub name: String,
     /// its `id:`, which the `steps` context goes by
     pub id: Option<String>,
+    /// the keys of its own `env:`, which come last in its process env, after what `$GITHUB_ENV` carried
+    pub env_keys: Vec<String>,
     pub line: usize,
     pub kind: StepKind,
     pub continue_on_error: bool,
@@ -613,7 +615,8 @@ fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<Str
         step_kind(s, sc, &Ctx { env_open: ran_before, ..cx.clone() }, tools, &mut own, &mut setup).unwrap_or_else(StepKind::Skip)
     };
     let warnings = merged(&kind, sc.warn, own);
-    Step { name, id: s["id"].as_str().map(str::to_string), line, kind, continue_on_error, warnings, setup }
+    let env_keys = s["env"].as_object().map_or(vec![], |m| m.keys().cloned().collect());
+    Step { name, id: s["id"].as_str().map(str::to_string), env_keys, line, kind, continue_on_error, warnings, setup }
 }
 
 /// A step's warnings: the env's (`warn`) when it runs, and its own. A step that runs nothing uses no env, but keeps the
