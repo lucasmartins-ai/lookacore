@@ -134,13 +134,13 @@ pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Pa
             r.warnings = step.warnings.clone();
         }
         let StepKind::Run { script, shell, wd, env } = &step.kind else {
-            if step.kind == StepKind::Noop {
+            let off = step.kind == StepKind::Off;
+            if off || step.kind == StepKind::Noop {
                 r.status = "passed".into();
             }
-            // only a late step's no-op is an `if:` lkc knows false; any other stands in for an action, or wasn't planned
-            let known = matches!((&planned.kind, &step.kind), (StepKind::Late(_), StepKind::Noop));
+            // a step GitHub skips reads `skipped`; one lkc stood in for or left out, null: what it gives is unknown here
             if let Some(id) = &step.id {
-                so_far.steps.insert(id.clone(), if known { json!({"outputs": {}, "outcome": "skipped", "conclusion": "skipped"}) } else { Value::Null });
+                so_far.steps.insert(id.clone(), if off { json!({"outputs": {}, "outcome": "skipped", "conclusion": "skipped"}) } else { Value::Null });
             }
             continue;
         };

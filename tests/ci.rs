@@ -1001,6 +1001,23 @@ fn a_missing_secret_taints_what_its_step_hands_on() {
     done(&dir, &home);
 }
 
+/// `steps.<id>` as GitHub has it: a continue-on-error failure's outcome is `failure` and its conclusion `success`, and a
+/// step whose `if:` is false (for sure, at plan time) is `skipped`, outputs empty. So `noopid`'s gate runs its `exit 1`.
+#[test]
+fn steps_of_a_failed_or_skipped_step_read_as_on_github() {
+    if !native_only() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  coe:\n    runs-on: macos-latest\n    steps:\n      - id: x\n        continue-on-error: true\n        run: exit 3\n      - name: outcome failure, conclusion success\n        if: steps.x.outcome == 'failure' && steps.x.conclusion == 'success'\n        run: echo ok-coe\n      - name: conclusion failure\n        if: steps.x.conclusion == 'failure'\n        run: exit 1\n  noopid:\n    runs-on: macos-latest\n    steps:\n      - run: echo hi\n      - id: y\n        if: github.event_name == 'push'\n        run: echo never\n      - name: reads a plan-time skipped step\n        if: steps.y.outcome == 'skipped' && steps.y.conclusion == 'skipped' && steps.y.outputs.z == ''\n        run: exit 1\n";
+    let (dir, home) = wf_repo("stepsctx", wf);
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    let legs: Vec<Vec<Value>> = v["legs"].as_array().unwrap().iter().map(|l| l["steps"].as_array().unwrap().iter().map(|s| s["status"].clone()).collect()).collect();
+    assert_eq!((code, legs), (1, vec![vec![json!("failed"), json!("passed"), json!("passed")], vec![json!("passed"), json!("passed"), json!("failed")]]), "{v}");
+    assert!(std::fs::read_to_string(dir.join(v["legs"][0]["steps"][1]["log"].as_str().unwrap())).unwrap().contains("ok-coe"), "{v}");
+    assert!(v["legs"][0]["steps"][2]["log"].is_null(), "conclusion failure is off: {v}");
+    done(&dir, &home);
+}
+
 /// Names in `tmp` that start `lkc-ci-<pid>-`: what run `pid` left there.
 fn left_by(tmp: &Path, pid: u32) -> Vec<String> {
     let prefix = format!("lkc-ci-{pid}-");

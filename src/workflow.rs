@@ -21,8 +21,10 @@ pub enum Where {
 pub enum StepKind {
     /// `env` is the whole environment of the step: workflow, then job, then step.
     Run { script: String, shell: String, wd: Option<String>, env: Map<String, Value> },
-    /// Covered by the workspace, the image or the caches (checkout, setup-*, cache, artifacts), or its `if:` is false.
+    /// An action lkc stands in for: the workspace, the image or the caches cover it (checkout, setup-*, cache, artifacts).
     Noop,
+    /// Its `if:` is false, here and on GitHub, which skips it: `steps.<id>` reads `skipped`.
+    Off,
     /// Left out, with the reason to report: `unsupported-uses: x/y@v1`, `unsupported-expression: …`, `unsupported-if: …`,
     /// `if: unknown locally (…)`.
     Skip(String),
@@ -580,7 +582,7 @@ struct Scope<'a> {
 fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, warn: &mut Vec<String>, setup: &mut Option<(String, Option<String>)>, taint: &mut Vec<String>) -> Result<StepKind, String> {
     let cx = &env_of(&s["env"], cx, warn)?;
     if s["if"].as_str().map(|c| cond(c, cx, warn, sc.actions)).transpose()? == Some(false) {
-        return Ok(StepKind::Noop);
+        return Ok(StepKind::Off);
     }
     if let Some(u) = s["uses"].as_str() {
         tools.extend(toolchain(u, &s["with"], cx));
@@ -601,9 +603,17 @@ fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, w
     Ok(StepKind::Run { script, shell: shell_cmd(s["shell"].as_str().or(sc.shell)), wd, env })
 }
 
-/// A step as `step_kind` plans it, or `Late` when `ran_before` (a step before it runs) and it is a `run:` step that reads
-/// `env` or `steps`. A `uses:` step after one that runs reads an `env` key the plan lacks as unknown (`Ctx::env_open`).
-fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<String>>, ran_before: bool) -> Step {
+/// The `steps` context the steps `before` one make when none of them runs: each with an id whose `if:` is false
+/// skipped, any other null (an action lkc stands in for, or a step it leaves out: what it gives is unknown).
+fn skipped(before: &[Step]) -> Map<String, Value> {
+    let entry = |b: &Step| if b.kind == StepKind::Off { json!({"outputs": {}, "outcome": "skipped", "conclusion": "skipped"}) } else { Value::Null };
+    before.iter().filter_map(|b| Some((b.id.clone()?, entry(b)))).collect()
+}
+
+/// A step as `step_kind` plans it, or `Late` when a step `before` it runs and it is a `run:` step that reads `env` or
+/// `steps`. A `uses:` step after one that runs reads an `env` key the plan lacks as unknown (`Ctx::env_open`).
+fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<String>>, before: &[Step]) -> Step {
+    let ran_before = before.iter().any(|s| matches!(s.kind, StepKind::Run { .. } | StepKind::Late(_)));
     let cx = sc.cx;
     let shown = |t: &str| expr::interpolate(t, cx).unwrap_or_else(|_| t.to_string());
     let name = s["name"]
@@ -621,7 +631,7 @@ fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<Str
         StepKind::Late(Box::new(Late { step: s.clone(), cx: cx.clone(), warn: sc.warn.to_vec(), shell: sc.shell.map(str::to_string), wd: sc.wd.map(str::to_string), actions: sc.actions.to_vec() }))
     } else {
         let open = if ran_before { vec!["{key} may come from $GITHUB_ENV".to_string()] } else { vec![] };
-        step_kind(s, sc, &Ctx { env_open: open, ..cx.clone() }, tools, &mut own, &mut setup, &mut taint).unwrap_or_else(StepKind::Skip)
+        step_kind(s, sc, &Ctx { env_open: open, steps: Some(skipped(before)), ..cx.clone() }, tools, &mut own, &mut setup, &mut taint).unwrap_or_else(StepKind::Skip)
     };
     let warnings = merged(&kind, sc.warn, own);
     let env_keys = s["env"].as_object().map_or(vec![], |m| m.keys().cloned().collect());
@@ -790,8 +800,8 @@ impl Planner<'_> {
         let (mut tools, job_line) = (vec![], leg.job_line);
         let mut steps: Vec<Step> = vec![];
         for (i, s) in job["steps"].as_array().into_iter().flatten().enumerate() {
-            let ran_before = steps.iter().any(|s| matches!(s.kind, StepKind::Run { .. } | StepKind::Late(_)));
-            steps.push(step(s, i, lines.get(i).copied().unwrap_or(job_line), &sc, &mut tools, ran_before));
+            let planned = step(s, i, lines.get(i).copied().unwrap_or(job_line), &sc, &mut tools, &steps);
+            steps.push(planned);
         }
         leg.services = services;
         leg.steps = steps;
@@ -1098,7 +1108,7 @@ mod tests {
         assert_eq!(k[0], StepKind::Noop);
         assert_eq!(k[1], StepKind::Noop);
         assert_eq!(k[2], StepKind::Skip("unsupported-uses: foo/bar@v1".into()));
-        assert_eq!(k[3], StepKind::Skip("unsupported-expression: steps.x.outputs.y".into()));
+        assert_eq!(reached(&l[0].steps[3]), StepKind::Run { script: "echo ".into(), shell: "bash -e {0}".into(), wd: None, env: Map::new() }, "no step has the id x: null");
         assert_eq!(k[4], StepKind::Run { script: "echo hi".into(), shell: "sh -e {0}".into(), wd: None, env: Map::new() });
         assert_eq!(l[0].steps[2].line, 12);
         assert_eq!(l[0].steps[0].name, "actions/checkout@v4");
@@ -1120,7 +1130,7 @@ mod tests {
         let StepKind::Run { wd, env, .. } = &t.steps[1].kind else { panic!() };
         assert_eq!((wd.as_deref(), &env["LEVEL"]), (Some("sub"), &json!("job")));
         assert!(t.steps[1].continue_on_error && !t.steps[0].continue_on_error);
-        assert_eq!(t.steps[2].kind, StepKind::Noop, "if: is false for a pull request");
+        assert_eq!(t.steps[2].kind, StepKind::Off, "if: is false for a pull request");
         assert_eq!(t.steps[3].kind, StepKind::Skip("unsupported-if: always".into()));
     }
 
@@ -1302,9 +1312,9 @@ mod tests {
         cx.secrets.insert("EMPTY".into(), json!(""));
         let s = legs(".github/workflows/ci.yml", src, &[], &cx).remove(0).steps;
         assert_eq!(s[0].kind, StepKind::Skip("if: unknown locally (secret DEPLOY_KEY missing)".into()));
-        assert_eq!((&s[1].kind, &s[1].warnings), (&StepKind::Noop, &vec!["var LH_GATE was empty".to_string()]));
-        assert_eq!((&s[2].kind, s[2].warnings.len()), (&StepKind::Noop, 0));
-        assert_eq!(s[3].kind, StepKind::Noop, "false before it reads the env value: false for sure");
+        assert_eq!((&s[1].kind, &s[1].warnings), (&StepKind::Off, &vec!["var LH_GATE was empty".to_string()]));
+        assert_eq!((&s[2].kind, s[2].warnings.len()), (&StepKind::Off, 0));
+        assert_eq!(s[3].kind, StepKind::Off, "false before it reads the env value: false for sure");
     }
 
     /// GitHub merges a step's own `env:` into the `env` context before it evaluates the step's `if:`, so the env pattern
@@ -1319,7 +1329,7 @@ mod tests {
         };
         let uses = StepKind::Skip("unsupported-uses: foo/bar@v1".into());
         assert!(matches!(&kinds(json!({"TOKEN": "t"}))[..], [StepKind::Run { .. }, u] if *u == uses), "{:?}", kinds(json!({"TOKEN": "t"})));
-        assert_eq!(kinds(json!({"TOKEN": ""}))[0], StepKind::Noop);
+        assert_eq!(kinds(json!({"TOKEN": ""}))[0], StepKind::Off);
         assert_eq!(kinds(json!({}))[0], StepKind::Skip("if: unknown locally (secret TOKEN missing)".into()));
     }
 
@@ -1332,7 +1342,7 @@ mod tests {
         let src = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      JOB: j\n    steps:\n      - if: env.FLAG == 'true'\n        run: echo first\n      - id: changes\n        run: echo FLAG=true >> \"$GITHUB_ENV\"\n      - name: gate\n        if: env.FLAG == 'true' && steps.changes.outputs.web == 'true'\n        run: echo ${{ env.FLAG }} ${{ env.JOB }}\n      - name: plain\n        run: echo no expression\n      - uses: foo/bar@v1\n        if: env.FLAG == 'true'\n      - uses: actions/checkout@v4\n        if: env.JOB == 'j'\n";
         let l = legs(".github/workflows/ci.yml", src, &[], &pr_ctx("abc123", "acme/app", "feature", "main", "", Map::new())).remove(0);
         let s = &l.steps;
-        assert_eq!(s[0].kind, StepKind::Noop, "nothing ran before it: FLAG is null for sure");
+        assert_eq!(s[0].kind, StepKind::Off, "nothing ran before it: FLAG is null for sure");
         assert!(matches!(s[1].kind, StepKind::Run { .. }) && matches!(s[3].kind, StepKind::Run { .. }), "{:?}", s[3].kind);
         assert_eq!(s[1].id.as_deref(), Some("changes"));
         assert!(matches!(s[2].kind, StepKind::Late(_)), "{:?}", s[2].kind);
@@ -1344,10 +1354,21 @@ mod tests {
         let k = late(carried(&[("FLAG", "true")]), changes("true"));
         let StepKind::Run { script, env, .. } = &k else { panic!("{k:?}") };
         assert_eq!((script.as_str(), &env["FLAG"]), ("echo true j", &json!("true")));
-        assert_eq!(late(carried(&[]), changes("true")), StepKind::Noop, "no FLAG in $GITHUB_ENV: null for sure");
-        assert_eq!(late(carried(&[("FLAG", "true")]), changes("false")), StepKind::Noop);
+        assert_eq!(late(carried(&[]), changes("true")), StepKind::Off, "no FLAG in $GITHUB_ENV: null for sure");
+        assert_eq!(late(carried(&[("FLAG", "true")]), changes("false")), StepKind::Off);
         let stood_in = json!({"changes": null}).as_object().unwrap().clone(); // an action lkc stood in for
         assert_eq!(late(carried(&[("FLAG", "true")]), stood_in), StepKind::Skip("unsupported-if: steps.changes.outputs.web".into()));
+    }
+
+    /// A step whose `if:` is false here is false on GitHub too (`Off`): GitHub skips it, so `steps.<id>` reads `skipped`,
+    /// its outputs empty, at plan time when nothing ran before, as when it is reached. An id nothing has is null.
+    #[test]
+    fn a_step_whose_if_is_false_reads_as_skipped() {
+        let src = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - id: y\n        if: github.event_name == 'push'\n        run: echo never\n      - if: steps.y.outcome == 'skipped' && steps.y.conclusion == 'skipped' && steps.y.outputs.z == ''\n        run: exit 1\n      - if: steps.nope.outcome == ''\n        run: echo absent\n";
+        let s = plan_of(src).remove(0).steps;
+        assert_eq!(s[0].kind, StepKind::Off);
+        assert!(matches!(s[1].kind, StepKind::Run { .. }), "{:?}", s[1].kind);
+        assert!(matches!(reached(&s[2]), StepKind::Run { .. }), "{:?}", s[2].kind);
     }
 
     /// GitHub rejects an `if:` that reads a context its place doesn't allow: `secrets` in any `if:`, and anything but
@@ -1388,14 +1409,15 @@ mod tests {
             legs(".github/workflows/ci.yml", src, &[], &cx).remove(0).steps.iter().map(|s| match reached(s) {
                 StepKind::Run { .. } => "run".to_string(),
                 StepKind::Noop => "noop".to_string(),
+                StepKind::Off => "off".to_string(),
                 StepKind::Skip(r) => r,
                 StepKind::Late(_) => unreachable!(),
             }).collect::<Vec<_>>()
         };
         let unknown = |s: &str| format!("if: unknown locally (secret {s} missing)");
         assert_eq!(kinds(&[]), [unknown("DEPLOY_TOKEN"), unknown("DEPLOY_TOKEN"), unknown("WF"), "run".into()]);
-        assert_eq!(kinds(&[("DEPLOY_TOKEN", ""), ("WF", "")]), ["noop", "run", "run", "run"], "empty on GitHub too");
-        assert_eq!(kinds(&[("DEPLOY_TOKEN", "t"), ("WF", "w")]), ["run", "noop", "run", "run"]);
+        assert_eq!(kinds(&[("DEPLOY_TOKEN", ""), ("WF", "")]), ["off", "run", "run", "run"], "empty on GitHub too");
+        assert_eq!(kinds(&[("DEPLOY_TOKEN", "t"), ("WF", "w")]), ["run", "off", "run", "run"]);
     }
 
     #[test]
@@ -1418,7 +1440,7 @@ mod tests {
         assert_eq!((l[0].at, l[0].image.as_deref()), (Where::Docker, Some("node:22-bookworm")), "with: reads vars");
         let s = &l[0].steps;
         assert_eq!((&s[0].kind, s[0].warnings.len()), (&StepKind::Noop, 0));
-        assert_eq!((&s[1].kind, &s[1].warnings), (&StepKind::Noop, &vec!["var LH_GATE was empty".to_string()]), "a no-op, not skipped");
+        assert_eq!((&s[1].kind, &s[1].warnings), (&StepKind::Off, &vec!["var LH_GATE was empty".to_string()]), "a no-op, not skipped");
         let StepKind::Run { script, env, .. } = &s[2].kind else { panic!("{:?}", s[2]) };
         assert_eq!((script.as_str(), &env["V"], &env["JOBV"]), ("echo yes ", &json!("yes"), &json!("")));
         assert_eq!(s[2].warnings, ["var SKIP was empty", "var JOBV was empty", "var NOPE was empty"]);
