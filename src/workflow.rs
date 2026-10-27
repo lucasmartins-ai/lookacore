@@ -148,7 +148,7 @@ fn key_of(t: &str) -> Option<&str> {
         return t[end + 1..].starts_with(':').then(|| &t[1..end]);
     }
     let at = t.find(": ").or_else(|| t.strip_suffix(':').map(str::len))?;
-    Some(&t[..at])
+    Some(t[..at].trim_end()) // `test :` is the key `test`, as yaml::parse reads it
 }
 
 /// The lines nested under line `at`: deeper ones, and `- ` items at its own indentation (GitHub style lists).
@@ -504,7 +504,10 @@ impl Planner<'_> {
     fn job(&self, name: &str, idx: Option<usize>) -> Vec<Leg> {
         let job = &self.wf["jobs"][name];
         let mut base = Leg::new(self.workflow, name, idx.map_or(0, |i| self.ls[i].no));
-        if !job.is_object() {
+        // the line scan and the parse disagree (a job the parse lacks, steps it counts otherwise): one of them misread
+        // the file, and a plan from it could miss what GitHub runs
+        let steps = job["steps"].as_array().map_or(0, Vec::len);
+        if !job.is_object() || idx.is_some_and(|i| steps_at(&self.ls, i).len() != steps) {
             return vec![base.not_run("unsupported-yaml")];
         }
         base.needs = needs_of(job);
@@ -617,8 +620,9 @@ pub fn legs(workflow: &str, src: &str, dockerfiles: &[String], ctx: &Ctx) -> Vec
     }
     let ls = scan(src);
     let found = jobs_at(&ls);
-    // jobs the scan missed (flow style, odd quoting) follow the ones it found
-    let mut names: Vec<String> = found.iter().map(|(n, _)| n.clone()).filter(|n| !wf["jobs"][n.as_str()].is_null()).collect();
+    // jobs the scan missed (flow style, odd quoting) follow the ones it found; one it found that the parse lacks is
+    // planned as `unsupported-yaml`
+    let mut names: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
     let rest: Vec<String> = wf["jobs"].as_object().into_iter().flatten().map(|(n, _)| n.clone()).filter(|n| !names.contains(n)).collect();
     names.extend(rest);
     let planner = Planner { workflow, ls, dockerfiles, ctx, wf };
@@ -868,6 +872,40 @@ mod tests {
         let l = legs(".github/workflows/ci.yml", src, &[], &cx);
         assert_eq!((l[0].at, l[0].reason.as_deref()), (Where::NotRun, Some("needs-image")));
         assert_eq!(l[0].steps[0].warnings, ["var NODE was empty"], "why there is no image");
+    }
+
+    /// The final review's repros (each passes actionlint and GitHub reads it): a wrapped step `name:`, a plain `run:`
+    /// continued on the next line, a wrapped job `env:` value. Every step and job after the wrap is planned.
+    #[test]
+    fn wrapped_plain_scalars_lose_no_step_or_job() {
+        let l = plan_of("on: pull_request\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Build the app with a name long enough\n          to wrap\n        run: echo build\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 7\n");
+        assert_eq!(l.iter().map(|l| (l.job.as_str(), l.at)).collect::<Vec<_>>(), [("build", Where::Docker), ("test", Where::Docker)]);
+        assert_eq!(l[0].steps[0].name, "Build the app with a name long enough to wrap");
+        let script = |s: &Step| match &s.kind {
+            StepKind::Run { script, .. } => script.clone(),
+            k => panic!("{k:?}"),
+        };
+        assert_eq!(script(&l[1].steps[0]), "exit 7");
+        let l = plan_of("on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo first\n          second\n      - run: exit 7\n");
+        assert_eq!(l[0].steps.iter().map(script).collect::<Vec<_>>(), ["echo first second", "exit 7"]);
+        let l = plan_of("on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      LONG: a value that\n        wraps\n    steps:\n      - run: exit 7\n");
+        let StepKind::Run { script, env, .. } = &l[0].steps[0].kind else { panic!("{:?}", l[0]) };
+        assert_eq!((script.as_str(), &env["LONG"]), ("exit 7", &json!("a value that wraps")));
+    }
+
+    /// YAML the parser can't read (here a multi-line quoted scalar) is reported, not planned short.
+    #[test]
+    fn a_multi_line_quoted_scalar_is_unsupported_yaml() {
+        let l = plan_of("on: pull_request\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - name: \"Build the\n          app\"\n        run: echo build\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 7\n");
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!((l[0].at, l[0].reason.as_deref()), (Where::NotRun, Some("unsupported-yaml")));
+    }
+
+    /// Where the line scan and the parse disagree on a job's steps (flow-style steps here), the job is not planned.
+    #[test]
+    fn a_job_whose_steps_the_scan_does_not_see_is_unsupported_yaml() {
+        let l = plan_of("on: pull_request\njobs:\n  flow:\n    runs-on: ubuntu-latest\n    steps: [{run: a}, {run: exit 7}]\n  ok:\n    runs-on: ubuntu-latest\n    steps:\n      - run: b\n");
+        assert_eq!(l.iter().map(|l| (l.job.as_str(), l.at, l.reason.as_deref())).collect::<Vec<_>>(), [("flow", Where::NotRun, Some("unsupported-yaml")), ("ok", Where::Docker, None)]);
     }
 
     fn with_matrix(extra: &str) -> String {
