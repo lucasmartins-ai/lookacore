@@ -14,6 +14,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +41,54 @@ fn kill_group(pgid: u32) {
     unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
 }
 
+/// The process groups of the native legs running now, 0 a free slot: at most 2 legs run at once.
+static LEADERS: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+
+/// SIGINT, SIGTERM, SIGHUP: kill what the native legs run, which sits in process groups of its own that a terminal's
+/// Ctrl-C doesn't reach, then die of the signal as lkc would without this. Async-signal-safe calls only.
+extern "C" fn on_signal(sig: libc::c_int) {
+    for l in &LEADERS {
+        let pgid = l.load(Ordering::SeqCst);
+        if pgid > 0 {
+            // SAFETY: kill(2) is async-signal-safe
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
+    }
+    // SAFETY: sigaction(2) and raise(3) are async-signal-safe; zeroed is SIG_DFL with an empty mask. The signal is
+    // blocked while this runs, so it is delivered, to the default action, once this returns.
+    unsafe {
+        let dfl: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, &dfl, std::ptr::null_mut());
+        libc::raise(sig);
+    }
+}
+
+fn on_signals() {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: installs `on_signal`, which makes async-signal-safe calls only
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Removes what runs killed before their cleanup left in `$TMPDIR`: a leg's temp dir (its scripts, secrets substituted
+/// in, and their unmasked output), a container's env file and checkout. That is every `lkc-ci-<pid>-…` whose lkc
+/// process `pid` is gone.
+fn sweep_tmp() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some((pid, _)) = name.strip_prefix("lkc-ci-").and_then(|r| r.split_once('-')) else { continue };
+        if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && !ci_run::alive(pid) {
+            let _ = if e.file_type().is_ok_and(|t| t.is_dir()) { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) };
+        }
+    }
+}
+
 /// A leg's temp dir: `work/` the workspace, `gh/` the step scripts, their output and the `$GITHUB_*` files. Every step
 /// joins the process group of `leader`, an idle `cat` this leg owns, so what a step leaves running (`npm start &`) lives
 /// on into the next steps, as on a runner, and is killed with the group when the leg ends. Dropping it removes the dir.
@@ -64,6 +113,9 @@ impl TempDir {
                 return Err(format!("cat: {e}"));
             }
         };
+        let pgid = leader.id() as i32;
+        // ponytail: no free slot (can't happen, 2 legs at most) leaves this leg to the leg's own cleanup only
+        let _ = LEADERS.iter().any(|l| l.compare_exchange(0, pgid, Ordering::SeqCst, Ordering::SeqCst).is_ok());
         let path = |d: &str| dir.join(d).display().to_string();
         let arch = if std::env::consts::ARCH == "x86_64" { "X64" } else { "ARM64" };
         let t = TempDir { ws: path("work"), gh: path("gh"), dir, arch, deadline, leader };
@@ -76,8 +128,12 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        kill_group(self.leader.id());
-        let _ = self.leader.wait();
+        let pgid = self.leader.id();
+        kill_group(pgid);
+        for l in &LEADERS {
+            let _ = l.compare_exchange(pgid as i32, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        let _ = self.leader.wait(); // only now can its pgid go to another process
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -271,7 +327,7 @@ fn blocked(leg: &Leg, deps: &[usize], legs: &[Leg], done: &[Option<LegResult>]) 
 fn schedule(root: &Path, sha: &str, legs: &[Leg], secrets: &Map<String, Value>) -> Vec<LegResult> {
     let masks = ci_run::masks(secrets);
     let millis = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    let run_id = &format!("{}-{millis}", std::process::id()); // the stale sweep reads the pid back
+    let run_id = &format!("{}-{millis}", std::process::id()); // `sweep_tmp` reads the pid back from temp names
     let deps = |i: usize| -> Vec<usize> { (0..legs.len()).filter(|&j| legs[j].workflow == legs[i].workflow && legs[i].needs.contains(&legs[j].job)).collect() };
     let mut done: Vec<Option<LegResult>> = vec![None; legs.len()];
     std::thread::scope(|s| {
@@ -342,6 +398,8 @@ fn verdict(r: &Report) -> i32 {
 /// Every leg at `rev`, and the verdict as an exit code.
 pub fn run_all(root: &Path, rev: &str) -> (i32, Report) {
     let t = Instant::now();
+    on_signals();
+    sweep_tmp();
     let mut r = Report { rev: rev.to_string(), duration_ms: 0, legs: vec![], error: None };
     match legs(root, rev, &mut r) {
         Ok(legs) => r.legs = legs,

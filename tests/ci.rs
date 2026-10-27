@@ -507,3 +507,75 @@ fn setup_actions_check_the_host_toolchain_on_native_legs() {
     assert_eq!((code, &s[0]["status"], &s[1]["status"]), (0, &json!("passed"), &json!("passed")), "{v}");
     done(&dir, &home);
 }
+
+/// Names in `tmp` that start `lkc-ci-<pid>-`: what run `pid` left there.
+fn left_by(tmp: &Path, pid: u32) -> Vec<String> {
+    let prefix = format!("lkc-ci-{pid}-");
+    std::fs::read_dir(tmp).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(&prefix)).collect()
+}
+
+/// Ctrl-C on `lkc ci` kills what its native legs run, and the next run removes what the killed one left in TMPDIR
+/// (the step scripts, secrets substituted in, and their unmasked output).
+#[test]
+fn sigint_kills_native_steps() {
+    use std::os::unix::process::ExitStatusExt;
+    if !native_only() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  slow:\n    runs-on: macos-latest\n    steps:\n      - run: sleep 300 & echo $! > \"$HOME/sleep.pid\"; wait\n";
+    let (dir, home) = wf_repo("sigint", wf);
+    let tmp = home.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut lkc = Command::new(env!("CARGO_BIN_EXE_lkc")).args(["ci", "--json"]).current_dir(&dir).env("HOME", &home).env("TMPDIR", &tmp).env(NO_DOCKER.0, NO_DOCKER.1).stdout(Stdio::null()).spawn().unwrap();
+    let pid_file = home.join("sleep.pid");
+    let sleep: i32 = (0..400)
+        .find_map(|_| {
+            let pid = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse().ok());
+            if pid.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            pid
+        })
+        .expect("the step started");
+    // SAFETY: a signal to the child this test started
+    unsafe { libc::kill(lkc.id() as i32, libc::SIGINT) };
+    assert_eq!(lkc.wait().unwrap().signal(), Some(libc::SIGINT), "lkc still dies of the signal");
+    let gone = (0..100).any(|_| {
+        // SAFETY: signal 0 only checks that the process exists
+        let gone = unsafe { libc::kill(sleep, 0) } != 0;
+        if !gone {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        gone
+    });
+    assert!(gone, "the step's `sleep 300` ({sleep}) outlived lkc");
+    assert!(!left_by(&tmp, lkc.id()).is_empty(), "a killed run can't clean up after itself");
+    let (code, _) = lkc_ci(&dir, &home, &["--json", "--rev", "no-such-rev"], &[("TMPDIR", tmp.to_str().unwrap())]);
+    assert_eq!((code, left_by(&tmp, lkc.id())), (2, vec![]), "the next run removes it");
+    done(&dir, &home);
+}
+
+#[test]
+fn leftovers_of_dead_runs_are_swept() {
+    let (dir, home) = wf_repo("sweep", "on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n");
+    let tmp = home.join("tmp");
+    let dead = {
+        let mut c = Command::new("true").spawn().unwrap();
+        c.wait().unwrap();
+        c.id()
+    };
+    let me = std::process::id();
+    let (dead_dir, dead_env, live_dir, not_a_run) = (format!("lkc-ci-{dead}-1-ci-t"), format!("lkc-ci-{dead}-1-ci-t.env"), format!("lkc-ci-{me}-1-ci-t"), "lkc-ci-test-1-ci-t".to_string());
+    for d in [&dead_dir, &live_dir, &not_a_run] {
+        std::fs::create_dir_all(tmp.join(d).join("gh")).unwrap();
+        std::fs::write(tmp.join(d).join("gh/step1"), "echo s3cr3t").unwrap();
+    }
+    std::fs::write(tmp.join(&dead_env), "TOK=s3cr3t\n").unwrap();
+    let (code, _) = lkc_ci(&dir, &home, &["--json"], &[("TMPDIR", tmp.to_str().unwrap())]);
+    let there = |n: &str| tmp.join(n).exists();
+    assert_eq!(code, 2);
+    assert!(!there(&dead_dir) && !there(&dead_env), "a dead run's temp dir and env file are removed");
+    assert!(there(&live_dir), "a running lkc's are kept");
+    assert!(there(&not_a_run), "only lkc-ci-<pid>-… names are a run's");
+    done(&dir, &home);
+}

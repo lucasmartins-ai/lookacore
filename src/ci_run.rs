@@ -111,7 +111,7 @@ fn now_secs() -> u64 {
 /// Whether process `pid` exists: `kill(pid, 0)` fails with ESRCH only when it doesn't (EPERM: it does, another
 /// user's). A missing or odd pid is no owner (0 and negatives would name process groups).
 // ponytail: a recycled pid keeps an orphan until that process exits; harmless, the next sweep gets it
-fn alive(pid: &str) -> bool {
+pub fn alive(pid: &str) -> bool {
     match pid.trim().parse::<i32>() {
         // SAFETY: signal 0 only checks that the process exists; nothing is sent
         Ok(p) if p > 0 => (unsafe { libc::kill(p, 0) }) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH),
