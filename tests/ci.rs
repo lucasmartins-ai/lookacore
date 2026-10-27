@@ -490,6 +490,25 @@ fn a_job_github_may_run_is_never_dropped() {
     done(&dir, &home);
 }
 
+/// The PR's author is gh's login on this host (`hosts.yml`'s `user:`), so a bot gate is decided; without one it is
+/// unknown. Nothing runs here: the bot job is dropped or not run, the other leg is GitHub's.
+#[test]
+fn the_pr_author_is_the_gh_login() {
+    let wf = "on: pull_request\njobs:\n  bot:\n    if: github.event.pull_request.user.login == 'dependabot[bot]'\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 1\n  win:\n    runs-on: windows-latest\n    steps:\n      - run: exit 0\n";
+    let (dir, home) = wf_repo("ghlogin", wf);
+    let gh = home.join("gh");
+    std::fs::create_dir_all(&gh).unwrap();
+    let env = [("GH_CONFIG_DIR", gh.to_str().unwrap())];
+    let jobs = |v: &Value| v["legs"].as_array().unwrap().iter().map(|l| (l["job"].clone(), l["where"].clone(), l["reason"].clone())).collect::<Vec<_>>();
+    let win = (json!("win"), json!("github-only"), Value::Null);
+    let (code, v) = ci_json(&dir, &home, &env);
+    assert_eq!((code, jobs(&v)), (2, vec![(json!("bot"), json!("not-run"), json!("if: unknown locally (github.event.pull_request.user.login is null here)")), win.clone()]), "{v}");
+    std::fs::write(gh.join("hosts.yml"), "github.com:\n    git_protocol: ssh\n    user: octocat\n").unwrap();
+    let (code, v) = ci_json(&dir, &home, &env);
+    assert_eq!((code, jobs(&v)), (2, vec![win]), "{v}");
+    done(&dir, &home);
+}
+
 /// The `--json` shape LookATester's `ci` check reads, pinned; and the human output, one line per leg and per failed
 /// step, with secrets masked in both.
 #[test]
@@ -630,9 +649,10 @@ fn a_run_leaves_git_status_clean() {
 /// as workflows do), a `$RUNNER_TEMP` dir of its own, and the PR's repository and refs.
 #[test]
 fn steps_get_the_runner_files_temp_dir_and_refs() {
-    let check = "          echo '## done' >> $GITHUB_STEP_SUMMARY\n          echo k=v >> $GITHUB_STATE\n          test -d \"$RUNNER_TEMP\" && echo x > $RUNNER_TEMP/x && test -f \"$RUNNER_TEMP/x\"\n          test \"$GITHUB_REPOSITORY\" = acme/runnerenv\n          test -n \"$GITHUB_HEAD_REF\" && test \"$GITHUB_HEAD_REF\" = \"${{ github.head_ref }}\"\n          test \"$GITHUB_BASE_REF\" = main\n";
+    let check = "          echo '## done' >> $GITHUB_STEP_SUMMARY\n          echo k=v >> $GITHUB_STATE\n          test -d \"$RUNNER_TEMP\" && echo x > $RUNNER_TEMP/x && test -f \"$RUNNER_TEMP/x\"\n          test \"$GITHUB_REPOSITORY\" = acme/runnerenv\n          test -n \"$GITHUB_HEAD_REF\" && test \"$GITHUB_HEAD_REF\" = \"${{ github.head_ref }}\"\n          test \"$GITHUB_BASE_REF\" = develop && test \"${{ github.base_ref }}\" = develop\n";
     let Some(wf) = local_jobs(check, "") else { return };
     let (dir, home) = wf_repo("runnerenv", &wf);
+    git(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"]); // the base: never assumed
     all_pass(&dir, &home, "HEAD", &[]);
     done(&dir, &home);
 }

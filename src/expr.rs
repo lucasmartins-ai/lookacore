@@ -231,16 +231,21 @@ fn get_ci<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {
     m.get(k).or_else(|| m.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v))
 }
 
-/// A context path. An unknown property of `env`, `matrix` or `github.event` is null, and a missing secret or var is
-/// `''`, as on GitHub (and noted in `warn`). A missing secret and a null `github.event` field are noted in `unknown` as
-/// well: GitHub may have a value there. `github` and `runner` have fields with real values that lkc does not provide
-/// (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any other context (`steps`, `needs`,
-/// `inputs`, ...) is an error: all of these name the whole path.
-fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<Value, String> {
+/// The top-level keys of a `pull_request` payload for `opened`, `synchronize` and `reopened`: any other `github.event`
+/// key is null on GitHub too.
+const EVENT_KEYS: [&str; 10] = ["action", "number", "pull_request", "repository", "sender", "before", "after", "organization", "enterprise", "installation"];
+
+/// A context path, and whether its value rests on what lkc doesn't know (noted in `unknown`). An unknown property of
+/// `env`, `matrix` or `github.event` is null, and a missing secret or var is `''`, as on GitHub (and noted in `warn`).
+/// Unknown are: a missing secret, a `github` field lkc lacks, a null under a `github.event` key a pull_request payload
+/// has (any other key is null on GitHub too). `github` and `runner` have fields with real values that lkc does not
+/// provide (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any other context (`steps`,
+/// `needs`, `inputs`, ...) is an error: all of these name the whole path.
+fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<(Value, bool), String> {
     let mut segs = p.split('.');
     let head = segs.next().unwrap_or("").to_ascii_lowercase();
     let (map, known, missing): (&Map<String, Value>, Option<&[&str]>, Option<&str>) = match head.as_str() {
-        "github" => (&ctx.github, Some(&["sha", "ref", "event_name", "workspace", "repository", "head_ref", "base_ref", "event"]), None),
+        "github" => (&ctx.github, Some(&["sha", "ref", "event_name", "workspace", "repository", "repository_owner", "head_ref", "base_ref", "event"]), None),
         "runner" => (&ctx.runner, Some(&["os", "arch"]), None),
         "env" => (&ctx.env, None, None),
         "matrix" => (&ctx.matrix, None, None),
@@ -251,7 +256,7 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
     let Some(first) = segs.next() else {
         // the whole of `secrets` would print every secret, and `github`/`runner` hold fields lkc doesn't provide;
         // `vars` goes with `secrets`, as the spec has it
-        return if known.is_none() && missing.is_none() { Ok(Value::Object(map.clone())) } else { Err(p.to_string()) };
+        return if known.is_none() && missing.is_none() { Ok((Value::Object(map.clone()), false)) } else { Err(p.to_string()) };
     };
     if known.is_some_and(|k| !k.iter().any(|n| n.eq_ignore_ascii_case(first))) {
         return Err(p.to_string());
@@ -267,19 +272,25 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
         if what == "secret" {
             note(unknown, format!("secret {first} missing")); // a var GitHub lacks is '' there too
         }
-        return Ok(Value::String(String::new())); // what GitHub gives for a missing secret or var
+        return Ok((Value::String(String::new()), what == "secret")); // what GitHub gives for a missing secret or var
     }
+    let key = segs.clone().next(); // of `github.event.<key>`
     for s in segs {
         cur = cur.and_then(Value::as_object).and_then(|m| get_ci(m, s));
     }
     let v = cur.cloned().unwrap_or(Value::Null);
-    if v.is_null() && head == "github" && first.eq_ignore_ascii_case("event") {
+    let lacks = match head.as_str() {
+        "github" if first.eq_ignore_ascii_case("event") => v.is_null() && key.is_some_and(|k| EVENT_KEYS.iter().any(|e| e.eq_ignore_ascii_case(k))),
+        "github" => v.is_null(),
+        _ => false,
+    };
+    if lacks {
         note(unknown, format!("{p} is null here"));
     }
-    Ok(v)
+    Ok((v, lacks))
 }
 
-fn call(name: &str, args: &[Node], ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<Value, String> {
+fn call(name: &str, args: &[Node], ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<(Value, bool), String> {
     let f = name.to_ascii_lowercase();
     let want = match f.as_str() {
         "startswith" | "contains" => 2,
@@ -290,31 +301,51 @@ fn call(name: &str, args: &[Node], ctx: &Ctx, warn: &mut Vec<String>, unknown: &
         return Err(format!("{name}: takes {want} argument(s)"));
     }
     let a = args.iter().map(|n| ev(n, ctx, warn, unknown)).collect::<Result<Vec<_>, _>>()?;
-    Ok(match f.as_str() {
-        "startswith" => Value::Bool(text(&a[0]).to_lowercase().starts_with(&text(&a[1]).to_lowercase())),
-        "contains" => Value::Bool(match &a[0] {
-            Value::Array(xs) => xs.iter().any(|x| loose_eq(x, &a[1])),
-            s => text(s).to_lowercase().contains(&text(&a[1]).to_lowercase()),
-        }),
-        _ => serde_json::from_str(&text(&a[0])).map_err(|e| format!("fromJSON: {e}"))?,
-    })
+    let u = a.iter().any(|(_, u)| *u);
+    let a: Vec<Value> = a.into_iter().map(|(v, _)| v).collect();
+    Ok((
+        match f.as_str() {
+            "startswith" => Value::Bool(text(&a[0]).to_lowercase().starts_with(&text(&a[1]).to_lowercase())),
+            "contains" => Value::Bool(match &a[0] {
+                Value::Array(xs) => xs.iter().any(|x| loose_eq(x, &a[1])),
+                s => text(s).to_lowercase().contains(&text(&a[1]).to_lowercase()),
+            }),
+            _ => serde_json::from_str(&text(&a[0])).map_err(|e| format!("fromJSON: {e}"))?,
+        },
+        u,
+    ))
 }
 
-fn ev(n: &Node, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<Value, String> {
+/// A value, as GitHub computes it from lkc's values, and whether its truthiness rests on what lkc doesn't know (what,
+/// noted in `unknown`).
+fn ev(n: &Node, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<(Value, bool), String> {
     Ok(match n {
-        Node::Lit(v) => v.clone(),
+        Node::Lit(v) => (v.clone(), false),
         Node::Path(p) => path(p, ctx, warn, unknown)?,
-        Node::Not(x) => Value::Bool(!truthy(&ev(x, ctx, warn, unknown)?)),
-        // like GitHub's, `&&` and `||` yield an operand, and the right side is not evaluated when unreached
-        Node::Bin(Op::And, a, b) => {
-            let l = ev(a, ctx, warn, unknown)?;
-            if truthy(&l) { ev(b, ctx, warn, unknown)? } else { l }
+        Node::Not(x) => {
+            let (v, u) = ev(x, ctx, warn, unknown)?;
+            (Value::Bool(!truthy(&v)), u)
         }
-        Node::Bin(Op::Or, a, b) => {
-            let l = ev(a, ctx, warn, unknown)?;
-            if truthy(&l) { l } else { ev(b, ctx, warn, unknown)? }
+        // like GitHub's, `&&` and `||` yield an operand, and the right side is not evaluated when a known left side
+        // decides. Three-valued (Kleene): an unknown side decides nothing, unless the other side decides alone
+        // (`unknown && false` is false), and then what the unknown side rested on is dropped
+        Node::Bin(op @ (Op::And | Op::Or), a, b) => {
+            let (and, mark) = (*op == Op::And, unknown.len());
+            let (l, lu) = ev(a, ctx, warn, unknown)?;
+            if !lu && truthy(&l) != and {
+                return Ok((l, false));
+            }
+            let (r, ru) = ev(b, ctx, warn, unknown)?;
+            let decided = lu && !ru && truthy(&r) != and;
+            if decided {
+                unknown.truncate(mark);
+            }
+            (if truthy(&l) == and { r } else { l }, (lu || ru) && !decided)
         }
-        Node::Bin(op, a, b) => Value::Bool(loose_eq(&ev(a, ctx, warn, unknown)?, &ev(b, ctx, warn, unknown)?) == (*op == Op::Eq)),
+        Node::Bin(op, a, b) => {
+            let ((x, xu), (y, yu)) = (ev(a, ctx, warn, unknown)?, ev(b, ctx, warn, unknown)?);
+            (Value::Bool(loose_eq(&x, &y) == (*op == Op::Eq)), xu || yu)
+        }
         Node::Call(f, args) => call(f, args, ctx, warn, unknown)?,
     })
 }
@@ -328,14 +359,19 @@ pub fn eval_warn(src: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, 
     eval_known(src, ctx, warn, &mut vec![])
 }
 
-/// `eval_warn`, noting as well in `unknown` what it read that GitHub may have otherwise: a missing secret (`secret X
-/// missing`), a `github.event` field lkc doesn't fill (`github.event.x is null here`). Only what it evaluated: the
-/// right side of an `&&` or `||` it didn't reach reads nothing.
+/// `eval_warn`, noting as well in `unknown` what the result rests on that GitHub may have otherwise: a missing secret
+/// (`secret X missing`), a `github` or `github.event` field lkc doesn't fill (`github.event.x is null here`). The result
+/// is unknown exactly when `unknown` gains a note: what an `&&` or `||` decided without it is dropped, and the right
+/// side of one it didn't reach reads nothing.
 pub fn eval_known(src: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<Value, String> {
+    ev(&parse(src)?, ctx, warn, unknown).map(|(v, _)| v)
+}
+
+fn parse(src: &str) -> Result<Node, String> {
     let mut p = Parser { toks: lex(src)?, at: 0 };
     let node = p.or()?;
     match p.toks.get(p.at) {
-        None => ev(&node, ctx, warn, unknown),
+        None => Ok(node),
         Some(t) => Err(format!("unexpected {t:?}")),
     }
 }
@@ -490,6 +526,60 @@ mod tests {
         }
         assert_eq!(eval("vars", &c).unwrap_err(), "vars", "never the whole map, as for secrets");
         assert_eq!(interpolate("x ${{ VARS }}", &c).unwrap_err(), "VARS");
+    }
+
+    /// `(truthy, what it rests on that lkc doesn't know)` of `e`.
+    fn known(e: &str, c: &Ctx) -> (bool, Vec<String>) {
+        let mut u = vec![];
+        let v = eval_known(e, c, &mut vec![], &mut u).unwrap();
+        (truthy(&v), u)
+    }
+
+    /// `&&` and `||` are three-valued (Kleene): an unknown side decides nothing, unless the other side decides alone,
+    /// whatever the order. `unknown && false` is false, `unknown || true` is true; with true or false on the other side
+    /// respectively, the result is unknown.
+    #[test]
+    fn and_or_are_three_valued() {
+        let c = ctx();
+        for u in ["secrets.NOPE == 'x'", "github.event.number == 1"] {
+            for e in [format!("{u} && false"), format!("false && {u}"), format!("({u}) && 1 == 2")] {
+                assert_eq!(known(&e, &c), (false, vec![]), "{e}");
+            }
+            for e in [format!("{u} || true"), format!("true || {u}"), format!("({u}) || 'a' == 'a'")] {
+                assert_eq!(known(&e, &c), (true, vec![]), "{e}");
+            }
+            for e in [format!("{u} && true"), format!("true && {u}"), format!("{u} || false"), format!("false || {u}"), format!("!({u})"), format!("contains('x', {u})")] {
+                assert!(!known(&e, &c).1.is_empty(), "{e}: unknown");
+            }
+        }
+        assert_eq!(known("(secrets.NOPE == 'x' && false) || github.event.number == 1", &c).1, ["github.event.number is null here"], "only what the result rests on");
+        assert!(!known("secrets.NOPE == ''", &c).1.is_empty(), "true here, but GitHub may have the secret");
+    }
+
+    /// A `pull_request` payload (opened, synchronize, reopened) has only `action`, `number`, `pull_request`,
+    /// `repository`, `sender`, `before`, `after`, `organization`, `enterprise` and `installation`: any other
+    /// `github.event` key is null on GitHub too. What lkc doesn't fill under those keys is unknown.
+    #[test]
+    fn event_keys_a_pull_request_payload_lacks_are_known_null() {
+        let mut c = ctx();
+        c.github.insert("event".into(), json!({"pull_request": {"draft": false}}));
+        for p in ["github.event.head_commit.message", "github.event.inputs.debug", "github.event.label.name", "github.event.ref", "github.event.commits", "github.event.release.tag_name", "github.event.workflow_run.conclusion"] {
+            assert_eq!(known(p, &c), (false, vec![]), "{p}");
+        }
+        assert_eq!(known("contains(github.event.head_commit.message, '[deploy]')", &c), (false, vec![]));
+        for p in ["github.event.number", "github.event.action", "github.event.pull_request.title", "github.event.before", "github.event.organization.login", "github.event.sender.login", "github.event.repository.private"] {
+            assert_eq!(known(p, &c), (false, vec![format!("{p} is null here")]), "{p}");
+        }
+        assert_eq!(known("github.event.pull_request.draft == false", &c), (true, vec![]));
+    }
+
+    /// A `github` field lkc lacks (`head_ref` off a branch, `base_ref` with no `origin/HEAD`) is unknown, never `''`.
+    #[test]
+    fn a_github_field_lkc_lacks_is_unknown() {
+        let c = ctx();
+        assert_eq!(known("github.head_ref == ''", &c), (true, vec!["github.head_ref is null here".to_string()]));
+        assert_eq!(known("github.repository_owner == 'acme'", &c), (false, vec!["github.repository_owner is null here".to_string()]));
+        assert_eq!(known("github.event_name == 'pull_request'", &c), (true, vec![]));
     }
 
     /// A missing secret is an empty string on GitHub, as an unset var is; lkc says so once.

@@ -118,21 +118,39 @@ impl Leg {
 pub const NATIVE_WS: &str = "/__lkc_native_ws__";
 
 /// The context of a pull request build of `sha`: what `github.*`, `runner.*` and `secrets.*` read in a leg. `plan` adds
-/// `vars.*`. Of `github.event.pull_request`, what a push here opens: a PR from this repo (not a fork) at `sha`, its
-/// `head.ref` the branch when known, its repos' `full_name` the repository when known.
-pub fn pr_ctx(sha: &str, repository: &str, head_ref: &str, secrets: Map<String, Value>) -> Ctx {
+/// `vars.*`. The event is what a push here makes on GitHub: an open, ready (not draft), unmerged PR from this repo (not
+/// a fork) at `sha`, its author and sender a `User`. `repository` (`owner/name`), `head_ref`, `base_ref` (the default
+/// branch) and `login` (who pushes) are "" when lkc doesn't know them, and so is every field taken from them: an `if:`
+/// that reads one is unknown, never a guess. Left unknown too: the PR's number, title, body, labels, base sha,
+/// `before`, and `github.event.action`, which `cond` tries per action.
+pub fn pr_ctx(sha: &str, repository: &str, head_ref: &str, base_ref: &str, login: &str, secrets: Map<String, Value>) -> Ctx {
     let obj = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect::<Map<String, Value>>();
-    let base = "main";
-    let mut github = obj(&[("sha", sha), ("ref", "refs/pull/0/merge"), ("event_name", "pull_request"), ("workspace", "/work"), ("repository", repository), ("head_ref", head_ref), ("base_ref", base)]);
-    let mut pr = json!({"head": {"sha": sha, "repo": {"fork": false}}, "base": {"ref": base}});
-    if !repository.is_empty() {
-        pr["head"]["repo"]["full_name"] = repository.into();
-        pr["base"]["repo"] = json!({"full_name": repository});
+    let mut github = obj(&[("sha", sha), ("ref", "refs/pull/0/merge"), ("event_name", "pull_request"), ("workspace", "/work")]);
+    let mut pr = json!({"head": {"sha": sha, "repo": {"fork": false}}, "base": {}, "draft": false, "state": "open", "merged": false, "user": {"type": "User"}});
+    let mut event = json!({"after": sha, "sender": {"type": "User"}, "repository": {}});
+    if let Some((owner, name)) = repository.split_once('/') {
+        let repo = json!({"full_name": repository, "name": name, "owner": {"login": owner}});
+        github.insert("repository".into(), repository.into());
+        github.insert("repository_owner".into(), owner.into());
+        event["repository"] = repo.clone(); // before `default_branch` goes in
+        pr["base"]["repo"] = repo.clone();
+        pr["head"]["repo"] = json!({"fork": false, "full_name": repository, "name": name, "owner": {"login": owner}});
     }
     if !head_ref.is_empty() {
+        github.insert("head_ref".into(), head_ref.into());
         pr["head"]["ref"] = head_ref.into();
     }
-    github.insert("event".into(), json!({"pull_request": pr}));
+    if !base_ref.is_empty() {
+        github.insert("base_ref".into(), base_ref.into());
+        pr["base"]["ref"] = base_ref.into();
+        event["repository"]["default_branch"] = base_ref.into();
+    }
+    if !login.is_empty() {
+        pr["user"]["login"] = login.into();
+        event["sender"]["login"] = login.into();
+    }
+    event["pull_request"] = pr;
+    github.insert("event".into(), event);
     Ctx {
         github,
         runner: obj(&[("os", "Linux"), ("arch", "ARM64")]),
@@ -219,19 +237,21 @@ pub fn step_lines(src: &str, job: &str) -> Vec<usize> {
 
 // ---- planning ----
 
-/// Whether a push to a PR runs the workflow: `pull_request` with no `types:` (GitHub's default `opened`, `synchronize`,
-/// `reopened`), or with one of those in it. A `types: [closed]` teardown doesn't run.
-fn triggers_pr(on: &Value) -> bool {
-    let push = |t: &Value| t.as_str().is_some_and(|t| matches!(t, "opened" | "synchronize" | "reopened"));
+/// The `github.event.action`s a push to a PR may run the workflow with: `opened`, `synchronize` and `reopened` for
+/// `pull_request` with no `types:` (GitHub's default), else those of them its `types:` lists. None: a push doesn't run
+/// it (no `pull_request`, a `types: [closed]` teardown). The push itself is a `synchronize`, but the run stands for the
+/// PR's opening as well.
+fn pr_actions(on: &Value) -> Vec<&'static str> {
+    let all = ["opened", "synchronize", "reopened"];
     match on {
-        Value::String(s) => s == "pull_request",
-        Value::Array(a) => a.iter().any(|v| v == "pull_request"),
-        Value::Object(m) => m.get("pull_request").is_some_and(|pr| match &pr["types"] {
-            Value::Null => true,
-            Value::Array(a) => a.iter().any(push),
-            t => push(t),
-        }),
-        _ => false,
+        Value::String(s) if s == "pull_request" => all.to_vec(),
+        Value::Array(a) if a.iter().any(|v| v == "pull_request") => all.to_vec(),
+        Value::Object(m) => match m.get("pull_request").map(|pr| &pr["types"]) {
+            None => vec![],
+            Some(Value::Null) => all.to_vec(),
+            Some(t) => all.into_iter().filter(|a| t.as_array().map_or(t == *a, |ts| ts.iter().any(|v| v == *a))).collect(),
+        },
+        _ => vec![],
     }
 }
 
@@ -263,17 +283,27 @@ fn ex<T>(r: Result<T, String>) -> Result<T, String> {
     r.map_err(|e| format!("unsupported-expression: {e}"))
 }
 
-/// An `if:` value: with or without `${{ }}`. `Err` is the reason to report: `unsupported-if: …` for what lkc can't
-/// evaluate, `if: unknown locally (…)` for a false that rests on what this host lacks (a secret, a `github.event`
-/// field), which GitHub may find true. Missing secrets and vars are noted in `warn`.
-// ponytail: a true that rests on them runs, though GitHub may find it false (`secrets.X == ''`); rare, and it can only
-// run more than GitHub does
-fn cond(s: &str, cx: &Ctx, warn: &mut Vec<String>) -> Result<bool, String> {
-    let mut unknown = vec![];
-    let v = expr::eval_known(expr::wrapped(s).unwrap_or(s), cx, warn, &mut unknown).map_err(|e| format!("unsupported-if: {e}"))?;
-    match expr::truthy(&v) {
-        false if !unknown.is_empty() => Err(format!("if: unknown locally ({})", unknown.join("; "))),
-        t => Ok(t),
+/// An `if:` value: with or without `${{ }}`, evaluated once per `github.event.action` the run stands for (`actions`,
+/// never empty). `Err` is the reason to report: `unsupported-if: …` for what lkc can't evaluate, `if: unknown locally
+/// (…)` for a result that rests on what this host lacks (a secret, a `github` or `github.event` field), or that differs
+/// between those actions. Missing secrets and vars are noted in `warn`.
+fn cond(s: &str, cx: &Ctx, warn: &mut Vec<String>, actions: &[&str]) -> Result<bool, String> {
+    let (mut yes, mut no) = (vec![], vec![]);
+    for a in actions {
+        let mut cx = cx.clone();
+        if let Some(Value::Object(event)) = cx.github.get_mut("event") {
+            event.insert("action".into(), (*a).into());
+        }
+        let mut unknown = vec![];
+        let v = expr::eval_known(expr::wrapped(s).unwrap_or(s), &cx, warn, &mut unknown).map_err(|e| format!("unsupported-if: {e}"))?;
+        if !unknown.is_empty() {
+            return Err(format!("if: unknown locally ({})", unknown.join("; ")));
+        }
+        if expr::truthy(&v) { yes.push(*a) } else { no.push(*a) }
+    }
+    match (yes.is_empty(), no.is_empty()) {
+        (false, false) => Err(format!("if: unknown locally (true when github.event.action is {}, false when {})", yes.join(" or "), no.join(" or "))),
+        (yes_empty, _) => Ok(!yes_empty),
     }
 }
 
@@ -478,11 +508,12 @@ struct Scope<'a> {
     warn: &'a [String], // missing secrets and vars in that env and in the job's `if:`
     shell: Option<&'a str>,
     wd: Option<&'a str>,
+    actions: &'a [&'static str], // `cond`'s
 }
 
 /// `Err` is the reason to report; `tools` collects the images the step's setup action implies, `setup` its `Step::setup`.
 fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, warn: &mut Vec<String>, setup: &mut Option<(String, Option<String>)>) -> Result<StepKind, String> {
-    if s["if"].as_str().map(|c| cond(c, cx, warn)).transpose()? == Some(false) {
+    if s["if"].as_str().map(|c| cond(c, cx, warn, sc.actions)).transpose()? == Some(false) {
         return Ok(StepKind::Noop);
     }
     if let Some(u) = s["uses"].as_str() {
@@ -532,6 +563,7 @@ struct Planner<'a> {
     ls: Vec<Ln<'a>>,
     dockerfiles: &'a [String],
     ctx: &'a Ctx,
+    actions: Vec<&'static str>,
 }
 
 impl Planner<'_> {
@@ -550,7 +582,7 @@ impl Planner<'_> {
         base.timeout_min = job["timeout-minutes"].as_str().and_then(|t| t.trim().parse().ok()).unwrap_or(15);
         base.runs_on = job["runs-on"].as_str().unwrap_or("").to_string();
         let mut warn = vec![]; // what the job's `if:` read empty, carried by its run steps
-        let unknown = match job["if"].as_str().map(|c| cond(c, self.ctx, &mut warn)) {
+        let unknown = match job["if"].as_str().map(|c| cond(c, self.ctx, &mut warn, &self.actions)) {
             None | Some(Ok(true)) => None,
             Some(Ok(false)) => return vec![],
             Some(Err(r)) if r.starts_with("unsupported-if") => return vec![base.not_run(r)],
@@ -617,7 +649,7 @@ impl Planner<'_> {
         let docker = leg.at == Where::Docker;
         let services = services(job, cx, &mut env_warn)?; // on a native leg, only for run_native to refuse it
         let dflt = |k: &str| job["defaults"]["run"][k].as_str().or_else(|| self.wf["defaults"]["run"][k].as_str());
-        let sc = Scope { cx, env: &env, warn: &env_warn, shell: dflt("shell"), wd: dflt("working-directory") };
+        let sc = Scope { cx, env: &env, warn: &env_warn, shell: dflt("shell"), wd: dflt("working-directory"), actions: &self.actions };
         let lines = idx.map(|i| steps_at(&self.ls, i)).unwrap_or_default();
         let (mut tools, job_line) = (vec![], leg.job_line);
         let steps = job["steps"].as_array().into_iter().flatten().enumerate().map(|(i, s)| step(s, i, lines.get(i).copied().unwrap_or(job_line), &sc, &mut tools)).collect();
@@ -655,7 +687,8 @@ impl Planner<'_> {
 pub fn legs(workflow: &str, src: &str, dockerfiles: &[String], ctx: &Ctx) -> Vec<Leg> {
     let wf = yaml::parse(src);
     let on = &wf["on"];
-    if !on.is_null() && !triggers_pr(on) {
+    let actions = pr_actions(on);
+    if !on.is_null() && actions.is_empty() {
         return vec![];
     }
     if on.is_null() || !wf["jobs"].is_object() || has_anchors(src) {
@@ -670,7 +703,7 @@ pub fn legs(workflow: &str, src: &str, dockerfiles: &[String], ctx: &Ctx) -> Vec
     let mut names: Vec<String> = found.iter().map(|(n, _)| n.clone()).collect();
     let rest: Vec<String> = wf["jobs"].as_object().into_iter().flatten().map(|(n, _)| n.clone()).filter(|n| !names.contains(n)).collect();
     names.extend(rest);
-    let planner = Planner { workflow, ls, dockerfiles, ctx, wf };
+    let planner = Planner { workflow, ls, dockerfiles, ctx, wf, actions };
     let names = in_needs_order(names, &planner.wf["jobs"]);
     let (mut out, mut off) = (vec![], vec![]); // `off`: the jobs GitHub skips
     for n in &names {
@@ -678,7 +711,7 @@ pub fn legs(workflow: &str, src: &str, dockerfiles: &[String], ctx: &Ctx) -> Vec
         // a job that needs a skipped one is skipped (GitHub's implicit `success()`), unless its own `if:` says otherwise
         // with a status function (`always()`), which lkc can't evaluate: that one is planned, as not-run. Only a job
         // whose `if:` is false for sure is skipped: one false only here (`if: unknown locally`) is planned, not run.
-        let unsupported = |c: &str| cond(c, ctx, &mut vec![]).is_err_and(|r| r.starts_with("unsupported-if"));
+        let unsupported = |c: &str| cond(c, ctx, &mut vec![], &planner.actions).is_err_and(|r| r.starts_with("unsupported-if"));
         let skipped = needs_of(job).iter().any(|d| off.contains(&d)) && !job["if"].as_str().is_some_and(unsupported);
         let legs = if skipped { vec![] } else { planner.job(n, found.iter().find(|(f, _)| f == n).map(|f| f.1)) };
         if legs.is_empty() {
@@ -721,6 +754,19 @@ pub fn repo_slug(url: &str) -> String {
     }
 }
 
+/// `user:` of github.com in gh's `hosts.yml`: the login gh is signed in as, or "". Nothing else of the file is used.
+fn gh_user(hosts: &str) -> String {
+    yaml::parse(hosts)["github.com"]["user"].as_str().unwrap_or("").to_string()
+}
+
+/// The login of `gh` on this host, from its `hosts.yml` (`$GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh` or `~/.config/gh`, as
+/// gh looks for it), or "". A local read of the login, never a token.
+fn gh_login() -> String {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let dir = var("GH_CONFIG_DIR").or_else(|| var("XDG_CONFIG_HOME").map(|x| x.join("gh"))).or_else(|| var("HOME").map(|h| h.join(".config/gh")));
+    dir.and_then(|d| std::fs::read_to_string(d.join("hosts.yml")).ok()).map_or(String::new(), |t| gh_user(&t))
+}
+
 /// Plans every workflow under `.github/workflows` as it is at `rev`, read with `git ls-tree` and `git show`, never
 /// from the working tree: the uncommitted edits are not what a push sends.
 pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>, vars: &Map<String, Value>) -> Result<Vec<Leg>, String> {
@@ -730,9 +776,13 @@ pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>, vars: &Map<Str
     let sha = git_line(root, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).map_err(|_| format!("{rev}: not a commit in {}", root.display()))?;
     let dockerfiles: Vec<String> = ls_tree(root, &sha, ".looka/ci")?.iter().filter_map(|p| p.strip_prefix(".looka/ci/")?.strip_suffix(".Dockerfile")).map(str::to_string).collect();
     let repo = git_line(root, &["config", "--get", "remote.origin.url"]).map(|u| repo_slug(&u)).unwrap_or_default();
-    // the PR's branch is the checked-out one, when `rev` is its tip
-    let head_ref = if git_line(root, &["rev-parse", "HEAD"]).is_ok_and(|h| h == sha) { git_line(root, &["symbolic-ref", "-q", "--short", "HEAD"]).unwrap_or_default() } else { String::new() };
-    let ctx = Ctx { vars: vars.clone(), ..pr_ctx(&sha, &repo, &head_ref, secrets.clone()) };
+    // the PR's branch: the checked-out one when `rev` is its tip, else the one branch whose tip `rev` is
+    let checked_out = || git_line(root, &["symbolic-ref", "-q", "--short", "HEAD"]).ok().filter(|_| git_line(root, &["rev-parse", "HEAD"]).is_ok_and(|h| h == sha));
+    let only = || git_line(root, &["for-each-ref", "--points-at", &sha, "--format=%(refname:short)", "refs/heads/"]).ok().filter(|b| !b.is_empty() && !b.contains('\n'));
+    let head_ref = checked_out().or_else(only).unwrap_or_default();
+    // the PR's base: the repo's default branch, as `origin/HEAD` has it
+    let base_ref = git_line(root, &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"]).ok().and_then(|r| r.strip_prefix("origin/").map(str::to_string)).unwrap_or_default();
+    let ctx = Ctx { vars: vars.clone(), ..pr_ctx(&sha, &repo, &head_ref, &base_ref, &gh_login(), secrets.clone()) };
     let mut out = vec![];
     for path in ls_tree(root, &sha, ".github/workflows")?.into_iter().filter(|p| p.ends_with(".yml") || p.ends_with(".yaml")) {
         let src = git(root, &["show", &format!("{sha}:{path}")])?;
@@ -763,7 +813,7 @@ mod tests {
     fn plan_of(src: &str) -> Vec<Leg> {
         let mut secrets = Map::new();
         secrets.insert("NPM_TOKEN".into(), json!("tok"));
-        legs(".github/workflows/ci.yml", src, &[], &pr_ctx("abc123", "acme/app", "feature", secrets))
+        legs(".github/workflows/ci.yml", src, &[], &pr_ctx("abc123", "acme/app", "feature", "main", "", secrets))
     }
 
     fn job<'a>(l: &'a [Leg], name: &str) -> &'a Leg {
@@ -834,7 +884,7 @@ mod tests {
         assert_eq!(job(&l, "plain").image.as_deref(), Some("buildpack-deps:bookworm"));
         let two = job(&l, "two");
         assert_eq!((two.at, two.reason.as_deref()), (Where::NotRun, Some("needs-image")));
-        let l = legs(".github/workflows/ci.yml", IMAGE, &["two".to_string()], &pr_ctx("abc123", "acme/app", "feature", Map::new()));
+        let l = legs(".github/workflows/ci.yml", IMAGE, &["two".to_string()], &pr_ctx("abc123", "acme/app", "feature", "main", "", Map::new()));
         let two = job(&l, "two");
         assert_eq!((two.at, two.reason.as_deref()), (Where::Docker, None));
         assert_eq!(two.dockerfile.as_deref(), Some(".looka/ci/two.Dockerfile"));
@@ -938,21 +988,96 @@ mod tests {
         assert_eq!(script, "echo feature main abc123");
     }
 
-    /// A false `if:` that rests on what this host lacks (a secret, a `github.event` field) is unknown here, not false: the
-    /// job is not run, keeping its steps and their warnings, and the jobs that need it stay planned (and not run).
+    /// The round-3 regressions: gates that are deterministic on GitHub for a push to an open, same-repo, ready PR are
+    /// deterministic here. A push is `synchronize`, but the run stands for each action the workflow's `types:` allow
+    /// (opened, synchronize, reopened): an `if:` true for some and false for others is unknown, not dropped.
+    #[test]
+    fn a_ready_same_repo_pull_request_decides_the_common_gates() {
+        let job = |name: &str, cond: &str| format!("  {name}:\n    if: {cond}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo {name}\n");
+        let jobs = [
+            job("closed", "github.event.action == 'closed'"),
+            job("not_closed", "github.event.action != 'closed'"),
+            job("opened", "github.event.action == 'opened'"),
+            job("fork_guard", "github.event.pull_request.head.repo.full_name == github.event.repository.full_name"),
+            job("draft", "github.event.pull_request.draft == true"),
+            job("ready", "${{ !github.event.pull_request.draft }}"),
+            job("merged", "github.event.pull_request.merged == true"),
+            job("bot", "github.event.sender.type == 'Bot' || github.event.pull_request.user.type == 'Bot'"),
+            job("deploy", "contains(github.event.head_commit.message, '[deploy]')"),
+            job("debug", "github.event.inputs.debug == 'true'"),
+            job("labeled", "github.event.label.name == 'e2e'"),
+            job("open", "github.event.pull_request.state == 'open' && github.event.after == github.sha && github.event.pull_request.head.sha == github.sha"),
+            job("owner", "github.repository_owner == 'acme' && github.event.repository.name == 'app' && github.event.repository.owner.login == 'acme' && github.event.pull_request.base.repo.name == 'app' && github.event.pull_request.head.repo.owner.login == 'acme'"),
+            job("number", "github.event.number == 1"),
+        ]
+        .concat();
+        let got = |src: &str| plan_of(src).iter().map(|l| (l.job.clone(), l.at, l.reason.clone())).collect::<Vec<_>>();
+        let row = |j: &str, at: Where, r: Option<&str>| (j.to_string(), at, r.map(str::to_string));
+        assert_eq!(
+            got(&format!("on: pull_request\njobs:\n{jobs}")),
+            [
+                row("not_closed", Where::Docker, None),
+                row("opened", Where::NotRun, Some("if: unknown locally (true when github.event.action is opened, false when synchronize or reopened)")),
+                row("fork_guard", Where::Docker, None),
+                row("ready", Where::Docker, None),
+                row("open", Where::Docker, None),
+                row("owner", Where::Docker, None),
+                row("number", Where::NotRun, Some("if: unknown locally (github.event.number is null here)")),
+            ]
+        );
+        // `types: [opened]`: the run stands for `opened` alone
+        let src = format!("on:\n  pull_request:\n    types: [opened]\njobs:\n{}{}", job("opened", "github.event.action == 'opened'"), job("sync", "github.event.action == 'synchronize'"));
+        assert_eq!(got(&src), [row("opened", Where::Docker, None)]);
+    }
+
+    /// The base branch (`origin/HEAD` here), the head branch and the author (`gh`'s login) fill the event when lkc has
+    /// them, and are unknown when it doesn't: never `main` or `''` by assumption.
+    #[test]
+    fn the_branches_and_the_author_are_filled_or_unknown() {
+        let job = |name: &str, cond: &str| format!("  {name}:\n    if: {cond}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ${{{{ github.event.pull_request.base.ref }}}}\n");
+        let src = ["on: pull_request\njobs:\n".to_string(), job("base", "github.base_ref == 'develop' && github.event.pull_request.base.ref == 'develop' && github.event.repository.default_branch == 'develop'"), job("head", "github.head_ref == 'feature' && github.event.pull_request.head.ref == 'feature'"), job("dependabot", "github.event.pull_request.user.login == 'dependabot[bot]'"), job("me", "github.event.sender.login == 'octocat' && github.event.pull_request.user.login == 'octocat'")].concat();
+        let got = |cx: &Ctx| legs(".github/workflows/ci.yml", &src, &[], cx).iter().map(|l| (l.job.clone(), l.at, l.reason.clone())).collect::<Vec<_>>();
+        let row = |j: &str, at: Where, r: Option<&str>| (j.to_string(), at, r.map(str::to_string));
+        let known = pr_ctx("abc123", "acme/app", "feature", "develop", "octocat", Map::new());
+        assert_eq!(got(&known), [row("base", Where::Docker, None), row("head", Where::Docker, None), row("me", Where::Docker, None)]);
+        let StepKind::Run { script, .. } = &legs(".github/workflows/ci.yml", &src, &[], &known)[0].steps[0].kind else { panic!() };
+        assert_eq!(script, "echo develop");
+        let unknown = |what: &[&str]| format!("if: unknown locally ({} is null here)", what.join(" is null here; "));
+        assert_eq!(
+            got(&pr_ctx("abc123", "acme/app", "", "", "", Map::new())),
+            [
+                row("base", Where::NotRun, Some(&unknown(&["github.base_ref", "github.event.pull_request.base.ref", "github.event.repository.default_branch"]))),
+                row("head", Where::NotRun, Some(&unknown(&["github.head_ref", "github.event.pull_request.head.ref"]))),
+                row("dependabot", Where::NotRun, Some(&unknown(&["github.event.pull_request.user.login"]))),
+                row("me", Where::NotRun, Some(&unknown(&["github.event.sender.login", "github.event.pull_request.user.login"]))),
+            ]
+        );
+    }
+
+    /// `user:` of gh's `hosts.yml` for github.com: the login only.
+    #[test]
+    fn the_gh_login_is_its_hosts_user() {
+        assert_eq!(gh_user("github.com:\n    users:\n        octocat:\n            git_protocol: ssh\n    git_protocol: ssh\n    user: octocat\n"), "octocat");
+        assert_eq!(gh_user("ghe.example.com:\n    user: someone\n"), "");
+        assert_eq!(gh_user(""), "");
+    }
+
+    /// A false `if:` that rests on what this host lacks (a secret) is unknown here, not false: the job is not run, keeping
+    /// its steps and their warnings, and the jobs that need it stay planned (and not run). `github.event.label` is not in
+    /// a pull_request payload for a push: null on GitHub too, so `label` is skipped for sure.
     #[test]
     fn a_job_if_false_only_here_is_not_run() {
         let job = |name: &str, extra: &str| format!("  {name}:\n{extra}    runs-on: ubuntu-latest\n    steps:\n      - run: echo {name}\n");
         let src = ["on: pull_request\njobs:\n".to_string(), job("preview", "    if: secrets.DEPLOY_TOKEN != ''\n"), job("e2e", "    needs: preview\n"), job("label", "    if: github.event.label.name == 'deploy'\n"), job("unit", "")].concat();
         let l = plan_of(&src);
         let got: Vec<_> = l.iter().map(|l| (l.job.as_str(), l.at, l.reason.as_deref())).collect();
-        assert_eq!(got, [("preview", Where::NotRun, Some("if: unknown locally (secret DEPLOY_TOKEN missing)")), ("e2e", Where::Docker, None), ("label", Where::NotRun, Some("if: unknown locally (github.event.label.name is null here)")), ("unit", Where::Docker, None)]);
+        assert_eq!(got, [("preview", Where::NotRun, Some("if: unknown locally (secret DEPLOY_TOKEN missing)")), ("e2e", Where::Docker, None), ("unit", Where::Docker, None)]);
         assert_eq!(l[0].steps[0].warnings, ["secret DEPLOY_TOKEN was empty"], "the job's warnings are kept");
         // `DEPLOY_TOKEN=` in the secrets file: empty on GitHub too, so the job and the ones that need it are skipped
-        let mut cx = pr_ctx("abc123", "acme/app", "feature", Map::new());
+        let mut cx = pr_ctx("abc123", "acme/app", "feature", "main", "", Map::new());
         cx.secrets.insert("DEPLOY_TOKEN".into(), json!(""));
         let l = legs(".github/workflows/ci.yml", &src, &[], &cx);
-        assert_eq!(l.iter().map(|l| l.job.as_str()).collect::<Vec<_>>(), ["label", "unit"], "no preview, no e2e");
+        assert_eq!(l.iter().map(|l| l.job.as_str()).collect::<Vec<_>>(), ["unit"], "no preview, no e2e");
     }
 
     /// The same at step level: skipped with the reason, not a silent no-op. A missing var stays `''`, as on GitHub, and a
@@ -960,7 +1085,7 @@ mod tests {
     #[test]
     fn a_step_if_false_only_here_is_skipped() {
         let src = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - name: deploy\n        if: secrets.DEPLOY_KEY != ''\n        run: ./deploy\n      - if: vars.LH_GATE\n        run: lhci\n      - if: secrets.EMPTY != ''\n        run: never\n      - if: github.event_name == 'push' && secrets.NOPE != ''\n        run: never\n";
-        let mut cx = pr_ctx("abc123", "acme/app", "feature", Map::new());
+        let mut cx = pr_ctx("abc123", "acme/app", "feature", "main", "", Map::new());
         cx.secrets.insert("EMPTY".into(), json!(""));
         let s = legs(".github/workflows/ci.yml", src, &[], &cx).remove(0).steps;
         assert_eq!((&s[0].kind, &s[0].warnings), (&StepKind::Skip("if: unknown locally (secret DEPLOY_KEY missing)".into()), &vec!["secret DEPLOY_KEY was empty".to_string()]));
@@ -982,7 +1107,7 @@ mod tests {
     #[test]
     fn vars_resolve_everywhere_and_missing_ones_warn() {
         let src = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    if: vars.SKIP != 'true'\n    env:\n      JOBV: ${{ vars.JOBV }}\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: ${{ vars.NODE }}\n      - name: lighthouse\n        if: vars.LH_GATE\n        run: npx lhci autorun\n      - if: vars.ON\n        env:\n          V: ${{ vars.ON }}\n        run: echo ${{ vars.ON }} ${{ vars.NOPE }}\n  off:\n    runs-on: ubuntu-latest\n    if: vars.OFF_JOB\n    steps:\n      - run: never\n";
-        let mut cx = pr_ctx("abc123", "acme/app", "feature", Map::new());
+        let mut cx = pr_ctx("abc123", "acme/app", "feature", "main", "", Map::new());
         cx.vars = json!({"NODE": "22", "ON": "yes"}).as_object().unwrap().clone();
         let l = legs(".github/workflows/ci.yml", src, &[], &cx);
         assert_eq!(l.len(), 1, "a job whose if: reads an empty var is off, as on GitHub");
@@ -1111,6 +1236,27 @@ mod tests {
         assert_eq!(script, "echo old");
         assert_eq!(l[0].dockerfile.as_deref(), Some(".looka/ci/test.Dockerfile"));
         assert!(plan(&dir, "HEAD", &Map::new(), &Map::new()).is_err(), "not a repository any more");
+    }
+
+    /// The base is `origin/HEAD`'s branch, unknown without it. The head is the checked-out branch when `rev` is HEAD,
+    /// else the one branch whose tip `rev` is; unknown when two branches are there, never `''`.
+    #[test]
+    fn plan_reads_the_branches_from_local_refs() {
+        let dir = temp_repo("refs");
+        let refs = |rev: &str| {
+            let l = plan(&dir, rev, &Map::new(), &Map::new()).unwrap();
+            (l[0].github.get("head_ref").cloned(), l[0].github.get("base_ref").cloned())
+        };
+        sh(&dir, &["checkout", "-q", "-b", "feat"]);
+        sh(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"]);
+        assert_eq!(refs("HEAD"), (Some(json!("feat")), Some(json!("develop"))));
+        sh(&dir, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        sh(&dir, &["checkout", "-q", "--detach"]);
+        assert_eq!(refs("HEAD").0, Some(json!("feat")), "the one branch at that commit");
+        sh(&dir, &["branch", "other"]);
+        sh(&dir, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+        assert_eq!(refs("HEAD"), (None, None), "two branches there; no origin/HEAD");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

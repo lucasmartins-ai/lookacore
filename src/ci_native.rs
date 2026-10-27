@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn an_unknown_setup_action_on_a_native_leg_is_skipped() {
         let src = "on: pull_request\njobs:\n  mac:\n    runs-on: macos-latest\n    steps:\n      - uses: actions/setup-java@v4\n        with:\n          java-version: 21\n      - run: java -version\n";
-        let mut leg = workflow::legs(".github/workflows/ci.yml", src, &[], &workflow::pr_ctx("abc", "acme/app", "f", Map::new())).remove(0);
+        let mut leg = workflow::legs(".github/workflows/ci.yml", src, &[], &workflow::pr_ctx("abc", "acme/app", "f", "main", "", Map::new())).remove(0);
         assert_eq!(check_toolchains(&mut leg, "."), 1, "the steps after it are not run");
         assert_eq!(leg.steps[0].kind, StepKind::Skip("host java version unknown".into()));
     }
