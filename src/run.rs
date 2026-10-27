@@ -582,10 +582,6 @@ struct Baseline {
 
 fn save(root: &Path, r: &Report) -> Result<String, String> {
     let dir = crate::safe::looka_dir(root, "evidence")?;
-    let gi = root.join(".looka/.gitignore");
-    if !gi.exists() {
-        crate::safe::write(&gi, b"*\n")?;
-    }
     let body = serde_json::to_string_pretty(r).map_err(|e| e.to_string())?;
     let name = format!(".looka/evidence/{}.json", r.finished_at);
     crate::safe::write(&root.join(&name), body.as_bytes())?;

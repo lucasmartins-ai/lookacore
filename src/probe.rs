@@ -942,10 +942,6 @@ fn resolve(page: &str, link: &str) -> Option<String> {
 
 fn save(root: &Path, p: &Probe) -> Result<String, String> {
     crate::safe::looka_dir(root, "evidence")?;
-    let gi = root.join(".looka/.gitignore");
-    if !gi.exists() {
-        crate::safe::write(&gi, b"*\n")?;
-    }
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let name = format!(".looka/evidence/probe-{ts}.json");
     crate::safe::write(&root.join(&name), serde_json::to_string_pretty(p).map_err(|e| e.to_string())?.as_bytes())?;

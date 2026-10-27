@@ -3,27 +3,32 @@
 
 use std::path::{Component, Path, PathBuf};
 
-/// `root/.looka/<rel>`, created if needed. Refuses when `.looka` or any part of `rel` that already exists is a symlink,
-/// and any `rel` that isn't plain names: `..` would climb out of `.looka` and an absolute path would replace it.
+/// `root/.looka/<rel>`, created if needed, with a `.looka/.gitignore` of `*` unless one is there: what lkc writes never
+/// shows up in `git status`, in repos `lkc init` never touched too. Refuses when `.looka` or any part of `rel` that
+/// already exists is a symlink, and any `rel` that isn't plain names: `..` would climb out of `.looka` and an absolute
+/// path would replace it.
 // ponytail: checks then creates, so a symlink swapped in between still wins; the threat is a committed link, not a race
 pub fn looka_dir(root: &Path, rel: &str) -> Result<PathBuf, String> {
-    let mut rest = Path::new(rel).components();
+    let rest = Path::new(rel).components();
     if !rest.clone().all(|c| matches!(c, Component::Normal(_))) {
         return Err(format!("{rel}: not a plain path under .looka"));
     }
+    // one level at a time: every parent was just checked, so this never creates through a link
+    let enter = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a symlink; remove it so lkc writes stay in the repo", p.display())),
+        Ok(_) => Ok(()),
+        Err(_) => std::fs::create_dir_all(p).map_err(|e| format!("could not create {}: {e}", p.display())),
+    };
     let mut p = root.join(".looka");
-    loop {
-        match std::fs::symlink_metadata(&p) {
-            Ok(m) if m.file_type().is_symlink() => return Err(format!("{} is a symlink; remove it so lkc writes stay in the repo", p.display())),
-            Ok(_) => {}
-            // one level at a time: every parent was just checked, so this never creates through a link
-            Err(_) => std::fs::create_dir_all(&p).map_err(|e| format!("could not create {}: {e}", p.display()))?,
-        }
-        match rest.next() {
-            Some(c) => p.push(c),
-            None => return Ok(p),
-        }
+    enter(&p)?;
+    if !p.join(".gitignore").exists() {
+        write(&p.join(".gitignore"), b"*\n")?;
     }
+    for c in rest {
+        p.push(c);
+        enter(&p)?;
+    }
+    Ok(p)
 }
 
 /// `fs::write` for a file under `.looka/` (whose dirs `looka_dir` checked) that refuses a symlink at the file itself,
@@ -92,6 +97,18 @@ mod tests {
         assert!(!outside.join("planted").exists(), "nothing created at the link's target");
         write(&dir.join("state.json"), b"{}").unwrap();
         assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), b"{}");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// `.looka` ignores itself, so nothing lkc writes there shows up in `git status`; a `.gitignore` already there stays.
+    #[test]
+    fn looka_dir_ignores_itself() {
+        let (root, _) = dirs("ignore");
+        looka_dir(&root, "ci/abc").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(".looka/.gitignore")).unwrap(), "*\n");
+        std::fs::write(root.join(".looka/.gitignore"), "mine\n").unwrap();
+        looka_dir(&root, "").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(".looka/.gitignore")).unwrap(), "mine\n");
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 }

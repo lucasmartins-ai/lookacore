@@ -547,6 +547,19 @@ fn the_workspace_is_a_shallow_clone_on_every_leg() {
     done(&dir, &home);
 }
 
+/// A run leaves the checkout's `git status` clean: `.looka/ci` logs ignore themselves, as verify's evidence does.
+#[test]
+fn a_run_leaves_git_status_clean() {
+    let Some(wf) = local_jobs("          echo hi\n", "") else { return };
+    let (dir, home) = wf_repo("status", &wf);
+    std::fs::remove_file(dir.join(".env")).unwrap();
+    all_pass(&dir, &home, "HEAD", &[]);
+    let status = Command::new("git").arg("-C").arg(&dir).args(["status", "--porcelain", "--untracked-files=all"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "", "lkc ci left files for git to see");
+    assert!(dir.join(".looka/ci").is_dir());
+    done(&dir, &home);
+}
+
 /// What a run must leave as it was in the source repo: HEAD, refs, objects, local config, the shallow file, the index.
 fn repo_state(dir: &Path) -> (String, Vec<u8>) {
     let out = |args: &[&str]| String::from_utf8_lossy(&Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().stdout).into_owned();
