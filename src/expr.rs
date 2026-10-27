@@ -253,7 +253,7 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
     let mut segs = p.split('.');
     let head = segs.next().unwrap_or("").to_ascii_lowercase();
     let (map, known, missing): (&Map<String, Value>, Option<&[&str]>, Option<&str>) = match head.as_str() {
-        "github" => (&ctx.github, Some(&["sha", "ref", "event_name", "workspace", "repository", "repository_owner", "head_ref", "base_ref", "event"]), None),
+        "github" => (&ctx.github, Some(&["sha", "ref", "event_name", "workspace", "repository", "repository_owner", "head_ref", "base_ref", "actor", "event"]), None),
         "runner" => (&ctx.runner, Some(&["os", "arch"]), None),
         "env" => (&ctx.env, None, None),
         "matrix" => (&ctx.matrix, None, None),
@@ -564,7 +564,7 @@ mod tests {
     #[test]
     fn github_and_runner_allow_only_the_fields_lkc_provides() {
         let c = ctx();
-        for p in ["github.token", "github.actor", "github.run_id", "runner.temp", "runner.name"] {
+        for p in ["github.token", "github.run_number", "github.run_id", "runner.temp", "runner.name"] {
             assert_eq!(eval(p, &c).unwrap_err(), p);
         }
         assert_eq!(eval("github.event.repository.private", &c).unwrap(), json!(null));

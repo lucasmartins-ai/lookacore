@@ -145,7 +145,7 @@ pub fn in_workspace(kind: &mut StepKind, ws: &str) {
 /// The context of a pull request build of `sha`: what `github.*`, `runner.*` and `secrets.*` read in a leg. `plan` adds
 /// `vars.*`. The event is what a push here makes on GitHub: an open, ready (not draft), unmerged PR from this repo (not
 /// a fork) at `sha`, its author and sender a `User`. `repository` (`owner/name`), `head_ref`, `base_ref` (the default
-/// branch) and `login` (who pushes) are "" when lkc doesn't know them, and so is every field taken from them: an `if:`
+/// branch) and `login` (who pushes: `github.actor` too) are "" when lkc doesn't know them, and so is every field taken from them: an `if:`
 /// that reads one is unknown, never a guess. Left unknown too: the PR's number, title, body, labels, base sha,
 /// `before`, and `github.event.action`, which `cond` tries per action.
 pub fn pr_ctx(sha: &str, repository: &str, head_ref: &str, base_ref: &str, login: &str, secrets: Map<String, Value>) -> Ctx {
@@ -172,6 +172,7 @@ pub fn pr_ctx(sha: &str, repository: &str, head_ref: &str, base_ref: &str, login
         event["repository"]["default_branch"] = base_ref.into();
     }
     if !login.is_empty() {
+        github.insert("actor".into(), login.into());
         pr["user"]["login"] = login.into();
         event["sender"]["login"] = login.into();
     }
@@ -1214,6 +1215,18 @@ mod tests {
                 row("me", Where::NotRun, Some(&unknown(&["github.event.sender.login", "github.event.pull_request.user.login"]))),
             ]
         );
+    }
+
+    /// `github.actor` is who pushes, gh's login as for `sender.login`; unknown without one, never a guess.
+    #[test]
+    fn the_actor_is_the_gh_login() {
+        let src = "on: pull_request\njobs:\n  t:\n    if: github.actor != 'dependabot[bot]'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ${{ github.actor }}\n";
+        let plan = |login: &str| legs(".github/workflows/ci.yml", src, &[], &pr_ctx("abc123", "acme/app", "feature", "main", login, Map::new()));
+        let l = plan("octocat");
+        let StepKind::Run { script, .. } = &l[0].steps[0].kind else { panic!("{:?}", l[0]) };
+        assert_eq!((l[0].at, script.as_str()), (Where::Docker, "echo octocat"));
+        let l = plan("");
+        assert_eq!((l[0].at, l[0].reason.as_deref()), (Where::NotRun, Some("if: unknown locally (github.actor is null here)")));
     }
 
     /// `user:` of gh's `hosts.yml` for github.com: the login only.
