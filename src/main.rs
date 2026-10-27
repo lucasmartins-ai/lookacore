@@ -270,6 +270,21 @@ fn main() {
             }
         }
         Some("ci") => {
+            // it runs the repo's workflow steps on this Mac: never on `--help` or a typo
+            const CI_USAGE: &str = "usage: lkc ci [--rev REV] [--json]\n  run the pull_request jobs of .github/workflows at REV (default HEAD) here, before a push\n";
+            if flags.contains_key("help") || pos.iter().any(|p| p == "-h" || p == "--help") {
+                print!("{CI_USAGE}");
+                exit(0)
+            }
+            let unknown = flags.keys().filter(|k| !matches!(k.as_str(), "rev" | "json" | "root")).min().map(|k| format!("--{k}"));
+            if let Some(x) = unknown.or_else(|| pos.first().cloned()) {
+                eprint!("lkc ci: unknown option {x}\n{CI_USAGE}");
+                exit(2)
+            }
+            if flags.get("rev").is_some_and(|r| r.as_deref().is_none_or(|r| r.is_empty() || r.starts_with('-'))) {
+                eprint!("lkc ci: --rev needs a revision\n{CI_USAGE}");
+                exit(2)
+            }
             let (c, r) = ci_native::run_all(&root, get("rev").as_deref().unwrap_or("HEAD"));
             code = c;
             fmt(json, &r, || ci_native::render(&root, &r))

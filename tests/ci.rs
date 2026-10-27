@@ -288,14 +288,19 @@ fn secrets_file(home: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
     path
 }
 
-/// `lkc ci <args>` in `dir` with HOME at `home`, plus `env`: (exit code, stdout).
-fn lkc_ci(dir: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+/// `lkc ci <args>` in `dir` with HOME at `home`, plus `env`.
+fn lkc_ci_output(dir: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_lkc"));
     c.arg("ci").args(args).current_dir(dir).env("HOME", home).envs(env.iter().copied());
     if let (Some(h), None) = (std::env::var_os("HOME"), std::env::var_os("DOCKER_CONFIG")) {
         c.env("DOCKER_CONFIG", Path::new(&h).join(".docker")); // the docker CLI's context lives in the real HOME
     }
-    let o = c.output().unwrap();
+    c.output().unwrap()
+}
+
+/// `lkc ci <args>`: (exit code, stdout).
+fn lkc_ci(dir: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    let o = lkc_ci_output(dir, home, args, env);
     (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
@@ -578,4 +583,48 @@ fn leftovers_of_dead_runs_are_swept() {
     assert!(there(&live_dir), "a running lkc's are kept");
     assert!(there(&not_a_run), "only lkc-ci-<pid>-… names are a run's");
     done(&dir, &home);
+}
+
+/// `lkc ci <args>` on a repo whose workflow would run a native step: (exit code, stdout, stderr, whether anything
+/// was planned and run, which leaves `.looka/ci`).
+fn ci_args(name: &str, args: &[&str]) -> (i32, String, String, bool) {
+    let (dir, home) = wf_repo(name, "on: pull_request\njobs:\n  mac:\n    runs-on: macos-latest\n    steps:\n      - run: echo ran\n");
+    let o = lkc_ci_output(&dir, &home, args, &[NO_DOCKER]);
+    let ran = dir.join(".looka/ci").exists();
+    done(&dir, &home);
+    (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned(), ran)
+}
+
+#[test]
+fn ci_help_prints_usage_and_runs_nothing() {
+    for flag in ["--help", "-h"] {
+        let (code, out, err, ran) = ci_args(&format!("help{flag}"), &[flag]);
+        assert_eq!((code, ran, err.as_str()), (0, false, ""), "{flag}: {out}{err}");
+        assert!(out.starts_with("usage: lkc ci [--rev REV] [--json]\n"), "{flag}: {out}");
+    }
+}
+
+#[test]
+fn ci_refuses_an_unknown_option() {
+    for flag in ["--bogus", "-x"] {
+        let (code, out, err, ran) = ci_args(&format!("bogus{flag}"), &[flag]);
+        assert_eq!((code, ran, out.as_str()), (2, false, ""), "{flag}: {err}");
+        assert!(err.starts_with(&format!("lkc ci: unknown option {flag}\n")) && err.contains("usage: lkc ci"), "{flag}: {err}");
+    }
+}
+
+#[test]
+fn ci_refuses_a_positional_argument() {
+    let (code, _, err, ran) = ci_args("extra", &["extra"]);
+    assert_eq!((code, ran), (2, false), "{err}");
+    assert!(err.starts_with("lkc ci: unknown option extra\n"), "{err}");
+}
+
+#[test]
+fn ci_rev_needs_a_value() {
+    for (i, args) in [&["--rev"][..], &["--rev="], &["--rev", "--json"]].into_iter().enumerate() {
+        let (code, _, err, ran) = ci_args(&format!("rev{i}"), args);
+        assert_eq!((code, ran), (2, false), "{args:?}: {err}");
+        assert!(err.starts_with("lkc ci: --rev needs a revision\n"), "{args:?}: {err}");
+    }
 }
