@@ -548,6 +548,21 @@ fn a_job_an_empty_var_turns_off_is_noted_on_stderr() {
     done(&dir, &home);
 }
 
+/// The env pattern on the step itself: its own `env:` is in the `env` context its `if:` reads, so with the secret set the
+/// step runs and fails, as on GitHub.
+#[test]
+fn a_steps_own_env_gates_it_end_to_end() {
+    if !docker_up() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - name: deploy\n        env:\n          HAS_TOKEN: ${{ secrets.TOKEN != '' }}\n        if: env.HAS_TOKEN == 'true'\n        run: exit 1\n";
+    let (dir, home) = wf_repo("stepenvif", wf);
+    secrets_file(&home, "stepenvif", "TOKEN=t\n", 0o600);
+    let (code, v) = ci_json(&dir, &home, &[]);
+    assert_eq!((code, &v["legs"][0]["steps"][0]["status"]), (1, &json!("failed")), "{v}");
+    done(&dir, &home);
+}
+
 /// The visibility matrix of LookADev's repos: every OS for a public repo (or a tag), ubuntu only for a private one.
 /// Here every leg it plans is GitHub's, so nothing runs.
 const VISIBILITY_MATRIX: &str = "on: pull_request\njobs:\n  t:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: ${{ fromJSON((!github.event.repository.private || startsWith(github.ref, 'refs/tags/')) && '[\"windows-latest\",\"windows-2022\"]' || '[\"windows-latest\"]') }}\n    steps:\n      - run: echo hi\n";

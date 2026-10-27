@@ -37,7 +37,7 @@ pub struct Step {
     /// `secret X was empty` for each `secrets.X` the leg's secrets lack, and `var X was empty` for each `vars.X` its vars
     /// lack, in what this step runs (its `if:`, script, `working-directory`, or its env, which includes the workflow's
     /// and job's, and the job's `if:`); the empty substitution is kept. A step that runs nothing has only the secrets and
-    /// vars its own `if:` and `with:` read.
+    /// vars its own `env:`, `if:` and `with:` read.
     pub warnings: Vec<String>,
     /// The toolchain a setup action pins, `(tool, version)`: node, python, go or rust, the version `None` when it is
     /// given in a way lkc can't read; any other `actions/setup-*` (java, dotnet, …) as its name, the version `None`. A
@@ -544,7 +544,9 @@ struct Scope<'a> {
 }
 
 /// `Err` is the reason to report; `tools` collects the images the step's setup action implies, `setup` its `Step::setup`.
+/// The step's own `env:` is in the `env` context of everything it evaluates, its `if:` too, as GitHub's runner merges it.
 fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, warn: &mut Vec<String>, setup: &mut Option<(String, Option<String>)>) -> Result<StepKind, String> {
+    let cx = &env_of(&s["env"], cx, warn)?;
     if s["if"].as_str().map(|c| cond(c, cx, warn, sc.actions)).transpose()? == Some(false) {
         return Ok(StepKind::Noop);
     }
@@ -554,11 +556,10 @@ fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, w
         return if is_noop(u) { Ok(StepKind::Noop) } else { Err(format!("unsupported-uses: {u}")) };
     }
     let Some(run) = s["run"].as_str() else { return Err("unsupported-step: neither run nor uses".into()) };
-    let cx = env_of(&s["env"], cx, warn)?;
     let env = cx.env.clone();
-    let script = ex(expr::interpolate_warn(run, &cx, warn))?;
+    let script = ex(expr::interpolate_warn(run, cx, warn))?;
     let wd = match s["working-directory"].as_str().or(sc.wd) {
-        Some(w) => Some(ex(expr::interpolate_warn(w, &cx, warn))?),
+        Some(w) => Some(ex(expr::interpolate_warn(w, cx, warn))?),
         None => None,
     };
     Ok(StepKind::Run { script, shell: shell_cmd(s["shell"].as_str().or(sc.shell)), wd, env })
@@ -1187,6 +1188,22 @@ mod tests {
         assert_eq!((&s[1].kind, &s[1].warnings), (&StepKind::Noop, &vec!["var LH_GATE was empty".to_string()]));
         assert_eq!((&s[2].kind, s[2].warnings.len()), (&StepKind::Noop, 0));
         assert_eq!(s[3].kind, StepKind::Noop, "false before it reads the env value: false for sure");
+    }
+
+    /// GitHub merges a step's own `env:` into the `env` context before it evaluates the step's `if:`, so the env pattern
+    /// works on the step itself, for a `run:` or a `uses:` step.
+    #[test]
+    fn a_steps_own_env_is_seen_by_its_if() {
+        let src = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - name: deploy\n        env:\n          HAS_TOKEN: ${{ secrets.TOKEN != '' }}\n        if: env.HAS_TOKEN == 'true'\n        run: exit 1\n      - uses: foo/bar@v1\n        env:\n          GO: 'no'\n        if: env.GO == 'no'\n";
+        let kinds = |secrets: Value| {
+            let mut cx = pr_ctx("abc123", "acme/app", "feature", "main", "", Map::new());
+            cx.secrets = secrets.as_object().unwrap().clone();
+            legs(".github/workflows/ci.yml", src, &[], &cx).remove(0).steps.into_iter().map(|s| s.kind).collect::<Vec<_>>()
+        };
+        let uses = StepKind::Skip("unsupported-uses: foo/bar@v1".into());
+        assert!(matches!(&kinds(json!({"TOKEN": "t"}))[..], [StepKind::Run { .. }, u] if *u == uses), "{:?}", kinds(json!({"TOKEN": "t"})));
+        assert_eq!(kinds(json!({"TOKEN": ""}))[0], StepKind::Noop);
+        assert_eq!(kinds(json!({}))[0], StepKind::Skip("if: unknown locally (secret TOKEN missing)".into()));
     }
 
     /// GitHub rejects an `if:` that reads a context its place doesn't allow: `secrets` in any `if:`, and anything but
