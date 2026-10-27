@@ -231,27 +231,39 @@ fn get_ci<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {
     m.get(k).or_else(|| m.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v))
 }
 
-/// A context path. An unknown property of a supported context is null, as on GitHub; an unsupported context
-/// (`steps`, `needs`, `inputs`, `vars`, ...) is an error naming the whole path.
-fn path(p: &str, ctx: &Ctx) -> Result<Value, String> {
+/// A context path. An unknown property of `env`, `matrix`, `secrets` or `github.event` is null, as on GitHub (a
+/// missing secret is also noted in `warn`). `github` and `runner` have fields with real values that lkc does not
+/// provide (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any other context
+/// (`steps`, `needs`, `inputs`, `vars`, ...) is an error: all of these name the whole path.
+fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
     let mut segs = p.split('.');
-    let map = match segs.next().unwrap_or("").to_ascii_lowercase().as_str() {
-        "github" => &ctx.github,
-        "env" => &ctx.env,
-        "matrix" => &ctx.matrix,
-        "runner" => &ctx.runner,
-        "secrets" => &ctx.secrets,
+    let head = segs.next().unwrap_or("").to_ascii_lowercase();
+    let (map, known): (&Map<String, Value>, Option<&[&str]>) = match head.as_str() {
+        "github" => (&ctx.github, Some(&["sha", "ref", "event_name", "workspace", "repository", "head_ref", "base_ref", "event"])),
+        "runner" => (&ctx.runner, Some(&["os", "arch"])),
+        "env" => (&ctx.env, None),
+        "matrix" => (&ctx.matrix, None),
+        "secrets" => (&ctx.secrets, None),
         _ => return Err(p.to_string()),
     };
     let Some(first) = segs.next() else { return Ok(Value::Object(map.clone())) };
+    if known.is_some_and(|k| !k.iter().any(|n| n.eq_ignore_ascii_case(first))) {
+        return Err(p.to_string());
+    }
     let mut cur = get_ci(map, first);
+    if head == "secrets" && cur.is_none() {
+        let w = format!("secret {first} was empty");
+        if !warn.contains(&w) {
+            warn.push(w);
+        }
+    }
     for s in segs {
         cur = cur.and_then(Value::as_object).and_then(|m| get_ci(m, s));
     }
     Ok(cur.cloned().unwrap_or(Value::Null))
 }
 
-fn call(name: &str, args: &[Node], ctx: &Ctx) -> Result<Value, String> {
+fn call(name: &str, args: &[Node], ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
     let f = name.to_ascii_lowercase();
     let want = match f.as_str() {
         "startswith" | "contains" => 2,
@@ -261,7 +273,7 @@ fn call(name: &str, args: &[Node], ctx: &Ctx) -> Result<Value, String> {
     if args.len() != want {
         return Err(format!("{name}: takes {want} argument(s)"));
     }
-    let a = args.iter().map(|n| ev(n, ctx)).collect::<Result<Vec<_>, _>>()?;
+    let a = args.iter().map(|n| ev(n, ctx, warn)).collect::<Result<Vec<_>, _>>()?;
     Ok(match f.as_str() {
         "startswith" => Value::Bool(text(&a[0]).to_lowercase().starts_with(&text(&a[1]).to_lowercase())),
         "contains" => Value::Bool(match &a[0] {
@@ -272,30 +284,34 @@ fn call(name: &str, args: &[Node], ctx: &Ctx) -> Result<Value, String> {
     })
 }
 
-fn ev(n: &Node, ctx: &Ctx) -> Result<Value, String> {
+fn ev(n: &Node, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
     Ok(match n {
         Node::Lit(v) => v.clone(),
-        Node::Path(p) => path(p, ctx)?,
-        Node::Not(x) => Value::Bool(!truthy(&ev(x, ctx)?)),
+        Node::Path(p) => path(p, ctx, warn)?,
+        Node::Not(x) => Value::Bool(!truthy(&ev(x, ctx, warn)?)),
         // like GitHub's, `&&` and `||` yield an operand, and the right side is not evaluated when unreached
         Node::Bin(Op::And, a, b) => {
-            let l = ev(a, ctx)?;
-            if truthy(&l) { ev(b, ctx)? } else { l }
+            let l = ev(a, ctx, warn)?;
+            if truthy(&l) { ev(b, ctx, warn)? } else { l }
         }
         Node::Bin(Op::Or, a, b) => {
-            let l = ev(a, ctx)?;
-            if truthy(&l) { l } else { ev(b, ctx)? }
+            let l = ev(a, ctx, warn)?;
+            if truthy(&l) { l } else { ev(b, ctx, warn)? }
         }
-        Node::Bin(op, a, b) => Value::Bool(loose_eq(&ev(a, ctx)?, &ev(b, ctx)?) == (*op == Op::Eq)),
-        Node::Call(f, args) => call(f, args, ctx)?,
+        Node::Bin(op, a, b) => Value::Bool(loose_eq(&ev(a, ctx, warn)?, &ev(b, ctx, warn)?) == (*op == Op::Eq)),
+        Node::Call(f, args) => call(f, args, ctx, warn)?,
     })
 }
 
 pub fn eval(src: &str, ctx: &Ctx) -> Result<Value, String> {
+    eval_warn(src, ctx, &mut vec![])
+}
+
+fn eval_warn(src: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
     let mut p = Parser { toks: lex(src)?, at: 0 };
     let node = p.or()?;
     match p.toks.get(p.at) {
-        None => ev(&node, ctx),
+        None => ev(&node, ctx, warn),
         Some(t) => Err(format!("unexpected {t:?}")),
     }
 }
@@ -325,10 +341,15 @@ pub fn wrapped(s: &str) -> Option<&str> {
 
 /// Replaces every `${{ … }}` in `s` with its value.
 pub fn interpolate(s: &str, ctx: &Ctx) -> Result<String, String> {
+    interpolate_warn(s, ctx, &mut vec![])
+}
+
+/// `interpolate`, noting each missing secret (substituted as empty) once in `warn` as `secret X was empty`.
+pub fn interpolate_warn(s: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<String, String> {
     let (mut out, mut rest) = (String::new(), s);
     while let Some((pre, e, post)) = split_expr(rest)? {
         out += pre;
-        out += &text(&eval(e, ctx)?);
+        out += &text(&eval_warn(e, ctx, warn)?);
         rest = post;
     }
     Ok(out + rest)
@@ -403,5 +424,26 @@ mod tests {
         for (v, t) in [(json!(null), false), (json!(false), false), (json!(0), false), (json!(""), false), (json!("0"), true), (json!([]), true), (json!("x"), true)] {
             assert_eq!(truthy(&v), t, "{v}");
         }
+    }
+
+    #[test]
+    fn github_and_runner_allow_only_the_fields_lkc_provides() {
+        let c = ctx();
+        for p in ["github.token", "github.actor", "github.run_id", "runner.temp", "runner.name"] {
+            assert_eq!(eval(p, &c).unwrap_err(), p);
+        }
+        assert_eq!(eval("github.event.repository.private", &c).unwrap(), json!(null));
+        assert_eq!(eval("github.SHA", &c).unwrap(), json!(null), "a known field this ctx lacks is null");
+        for p in ["env.NOPE", "matrix.nope", "secrets.NOPE"] {
+            assert_eq!(eval(p, &c).unwrap(), json!(null), "{p}");
+        }
+    }
+
+    #[test]
+    fn missing_secrets_are_reported_once() {
+        let mut w = vec![];
+        let s = interpolate_warn("${{ secrets.TOKEN }}|${{ secrets.NOPE }}|${{ secrets.NOPE }}|${{ matrix.nope }}", &ctx(), &mut w).unwrap();
+        assert_eq!(s, "s3|||");
+        assert_eq!(w, ["secret NOPE was empty"]);
     }
 }

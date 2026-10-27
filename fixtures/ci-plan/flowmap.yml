@@ -1,0 +1,11 @@
+name: CI
+on: pull_request
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+        include: [{os: windows-latest, node: 22}, {os: macos-latest, node: 22}]
+    steps:
+      - run: echo hi

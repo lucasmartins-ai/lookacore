@@ -1,0 +1,15 @@
+name: CI
+on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo clippy --token ${{ github.token }}
+      - run: echo ${{ runner.temp }}/x
+      - run: echo "[${{ github.event.repository.private }}]"
+      - run: test -z "${{ secrets.NOPE }}"
+      - run: echo ${{ secrets.NPM_TOKEN }}
+      - run: echo ${{ secrets.NOPE }}${{ secrets.NOPE }}
+      - run: echo hi
+        env:
+          X: ${{ secrets.STEP_LEVEL }}

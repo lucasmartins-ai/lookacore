@@ -34,6 +34,9 @@ pub struct Step {
     pub line: usize,
     pub kind: StepKind,
     pub continue_on_error: bool,
+    /// `secret X was empty` for each `secrets.X` the leg's secrets lack, in what this step runs (script, `working-directory`,
+    /// or its env, which includes the workflow's and job's). Only `Run` steps have any; the empty substitution is kept.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -226,12 +229,13 @@ fn cond(s: &str, cx: &Ctx) -> Result<bool, String> {
 }
 
 /// `raw` (an `env:` map) on top of `base`; each value may use `${{ }}` over the env visible at its level, which is `base`.
-fn env_of(raw: &Value, base: &Map<String, Value>, cx: &Ctx) -> Result<Map<String, Value>, String> {
+/// Missing secrets are noted in `warn`.
+fn env_of(raw: &Value, base: &Map<String, Value>, cx: &Ctx, warn: &mut Vec<String>) -> Result<Map<String, Value>, String> {
     let mut at = cx.clone();
     at.env = base.clone();
     let mut out = base.clone();
     for (k, v) in raw.as_object().into_iter().flatten() {
-        out.insert(k.clone(), Value::String(ex(expr::interpolate(&expr::text(v), &at))?));
+        out.insert(k.clone(), Value::String(ex(expr::interpolate_warn(&expr::text(v), &at, warn))?));
     }
     Ok(out)
 }
@@ -263,6 +267,11 @@ fn expand(m: &Value, order: &[String], cx: &Ctx) -> Result<Vec<Combo>, String> {
     let (mut include, mut exclude) = (vec![], vec![]);
     for k in keys {
         let Value::Array(items) = resolve(&obj[k.as_str()], cx)? else { return Err(format!("unsupported-matrix: {k} is not a list")) };
+        // yaml::parse reads a multi-key flow map (`{os: x, node: 22}`) as separate strings: a leg dropped for it would go unreported
+        let cut_map = items.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with('{')));
+        if cut_map || (matches!(k.as_str(), "include" | "exclude") && items.iter().any(|v| !v.is_object())) {
+            return Err("unsupported-yaml".into());
+        }
         match k.as_str() {
             "include" => include = items,
             "exclude" => exclude = items,
@@ -327,7 +336,7 @@ fn services(job: &Value, cx: &Ctx) -> Result<Vec<Service>, String> {
             Ok(Service {
                 name: name.clone(),
                 image: ex(expr::interpolate(&expr::text(&s["image"]), cx))?,
-                env: env_of(&s["env"], &Map::new(), cx)?,
+                env: env_of(&s["env"], &Map::new(), cx, &mut vec![])?,
                 health: health(&expr::text(&s["options"])),
             })
         })
@@ -393,12 +402,13 @@ fn toolchain(uses: &str, with: &Value, cx: &Ctx) -> Option<Option<String>> {
 struct Scope<'a> {
     cx: &'a Ctx,
     env: &'a Map<String, Value>,
+    warn: &'a [String], // missing secrets in that env
     shell: Option<&'a str>,
     wd: Option<&'a str>,
 }
 
 /// `Err` is the reason to report; `tools` collects the images the step's setup action implies.
-fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>) -> Result<StepKind, String> {
+fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, warn: &mut Vec<String>) -> Result<StepKind, String> {
     if let Some(c) = s["if"].as_str() {
         match cond(c, cx) {
             Ok(true) => {}
@@ -411,12 +421,12 @@ fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>) -
         return if is_noop(u) { Ok(StepKind::Noop) } else { Err(format!("unsupported-uses: {u}")) };
     }
     let Some(run) = s["run"].as_str() else { return Err("unsupported-step: neither run nor uses".into()) };
-    let env = env_of(&s["env"], sc.env, cx)?;
+    let env = env_of(&s["env"], sc.env, cx, warn)?;
     let mut cx = cx.clone();
     cx.env = env.clone();
-    let script = ex(expr::interpolate(run, &cx))?;
+    let script = ex(expr::interpolate_warn(run, &cx, warn))?;
     let wd = match s["working-directory"].as_str().or(sc.wd) {
-        Some(w) => Some(ex(expr::interpolate(w, &cx))?),
+        Some(w) => Some(ex(expr::interpolate_warn(w, &cx, warn))?),
         None => None,
     };
     Ok(StepKind::Run { script, shell: shell_cmd(s["shell"].as_str().or(sc.shell)), wd, env })
@@ -433,8 +443,12 @@ fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<Str
         .or_else(|| s["uses"].as_str().map(str::to_string))
         .unwrap_or_else(|| format!("step {}", i + 1));
     let continue_on_error = s["continue-on-error"].as_str().is_some_and(|c| shown(c) == "true");
-    let kind = step_kind(s, sc, &cx, tools).unwrap_or_else(StepKind::Skip);
-    Step { name, line, kind, continue_on_error }
+    let mut warnings = sc.warn.to_vec();
+    let kind = step_kind(s, sc, &cx, tools, &mut warnings).unwrap_or_else(StepKind::Skip);
+    if !matches!(kind, StepKind::Run { .. }) {
+        warnings.clear(); // nothing runs
+    }
+    Step { name, line, kind, continue_on_error, warnings }
 }
 
 struct Planner<'a> {
@@ -504,12 +518,13 @@ impl Planner<'_> {
 
     /// Env, services, steps and (for Docker) the image of one leg. `Err` is the reason the whole leg is left out.
     fn plan_steps(&self, leg: &mut Leg, job: &Value, idx: Option<usize>, cx: &Ctx) -> Result<(), String> {
-        let wf_env = env_of(&self.wf["env"], &Map::new(), cx)?;
-        let env = env_of(&job["env"], &wf_env, cx)?;
+        let mut env_warn = vec![];
+        let wf_env = env_of(&self.wf["env"], &Map::new(), cx, &mut env_warn)?;
+        let env = env_of(&job["env"], &wf_env, cx, &mut env_warn)?;
         let docker = leg.at == Where::Docker;
         let services = if docker { services(job, cx)? } else { vec![] };
         let dflt = |k: &str| job["defaults"]["run"][k].as_str().or_else(|| self.wf["defaults"]["run"][k].as_str());
-        let sc = Scope { cx, env: &env, shell: dflt("shell"), wd: dflt("working-directory") };
+        let sc = Scope { cx, env: &env, warn: &env_warn, shell: dflt("shell"), wd: dflt("working-directory") };
         let lines = idx.map(|i| steps_at(&self.ls, i)).unwrap_or_default();
         let (mut tools, job_line) = (vec![], leg.job_line);
         let steps = job["steps"].as_array().into_iter().flatten().enumerate().map(|(i, s)| step(s, i, lines.get(i).copied().unwrap_or(job_line), &sc, &mut tools)).collect();
@@ -581,9 +596,10 @@ fn git_line(root: &Path, args: &[&str]) -> Result<String, String> {
     git(root, args).map(|o| String::from_utf8_lossy(&o).trim().to_string())
 }
 
-/// Regular files directly under `dir` at `sha` (not symlinks, trees or submodules), as repo-relative paths.
+/// Regular files directly under `dir` (from the repo root, wherever `root` is inside it) at `sha`, not symlinks, trees
+/// or submodules, as repo-relative paths.
 fn ls_tree(root: &Path, sha: &str, dir: &str) -> Result<Vec<String>, String> {
-    let out = git(root, &["ls-tree", "-z", sha, &format!("{dir}/")])?;
+    let out = git(root, &["ls-tree", "-z", "--full-tree", sha, &format!("{dir}/")])?;
     Ok(String::from_utf8_lossy(&out).split('\0').filter_map(|e| e.split_once('\t').filter(|(meta, _)| meta.starts_with("100")).map(|(_, name)| name.to_string())).collect())
 }
 
@@ -633,6 +649,8 @@ mod tests {
     const ENV: &str = include_str!("../fixtures/ci-plan/env.yml");
     const ANCHORS: &str = include_str!("../fixtures/ci-plan/anchors.yml");
     const NEEDS: &str = include_str!("../fixtures/ci-plan/needs.yml");
+    const FIELDS: &str = include_str!("../fixtures/ci-plan/fields.yml");
+    const FLOWMAP: &str = include_str!("../fixtures/ci-plan/flowmap.yml");
 
     fn plan_of(src: &str) -> Vec<Leg> {
         let mut secrets = Map::new();
@@ -754,6 +772,50 @@ mod tests {
     }
 
     #[test]
+    fn unknown_github_and_runner_fields_skip_the_step() {
+        let s = &plan_of(FIELDS)[0].steps;
+        assert_eq!(s[0].kind, StepKind::Skip("unsupported-expression: github.token".into()));
+        assert_eq!(s[1].kind, StepKind::Skip("unsupported-expression: runner.temp".into()));
+        let StepKind::Run { script, .. } = &s[2].kind else { panic!("{:?}", s[2]) };
+        assert_eq!(script, "echo \"[]\"", "github.event.* stays null");
+    }
+
+    #[test]
+    fn missing_secrets_warn_on_the_step_that_uses_them() {
+        let s = &plan_of(FIELDS)[0].steps;
+        let StepKind::Run { script, .. } = &s[3].kind else { panic!("{:?}", s[3]) };
+        assert_eq!(script, "test -z \"\"", "the empty substitution is kept");
+        assert_eq!(s[3].warnings, ["secret NOPE was empty"]);
+        assert!(s[4].warnings.is_empty(), "NPM_TOKEN is provided");
+        assert_eq!(s[5].warnings, ["secret NOPE was empty"], "once per secret");
+        assert_eq!(s[6].warnings, ["secret STEP_LEVEL was empty"], "step env counts");
+        assert!(s[0].warnings.is_empty() && s[1].warnings.is_empty(), "a skipped step runs nothing");
+        let l = plan_of("name: CI\non: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      TOK: ${{ secrets.JOBTOK }}\n    steps:\n      - run: a\n      - uses: foo/bar@v1\n      - run: b\n");
+        let w: Vec<_> = l[0].steps.iter().map(|s| s.warnings.clone()).collect();
+        assert_eq!(w, [vec!["secret JOBTOK was empty"], vec![], vec!["secret JOBTOK was empty"]], "job env reaches every run step");
+    }
+
+    fn with_matrix(extra: &str) -> String {
+        format!("name: CI\non: pull_request\njobs:\n  test:\n    runs-on: ${{{{ matrix.os }}}}\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-latest]\n        {extra}\n    steps:\n      - run: hi\n")
+    }
+
+    #[test]
+    fn multi_key_flow_maps_in_a_matrix_are_reported_not_dropped() {
+        let mut cases = vec![plan_of(FLOWMAP)];
+        for extra in ["exclude: [{os: macos-latest, node: 20}]", "config: [{a: 1, b: 2}]"] {
+            cases.push(plan_of(&with_matrix(extra)));
+        }
+        for l in cases {
+            assert_eq!(l.len(), 1);
+            assert_eq!((l[0].job.as_str(), l[0].at, l[0].reason.as_deref()), ("test", Where::NotRun, Some("unsupported-yaml")));
+        }
+        // a one-key flow map is read correctly
+        let l = plan_of(&with_matrix("include: [{os: windows-latest}]"));
+        assert_eq!(l.len(), 3);
+        assert_eq!(l.iter().filter(|l| l.at == Where::GithubOnly).count(), 1);
+    }
+
+    #[test]
     fn step_lines_point_at_each_item() {
         assert_eq!(step_lines(PR, "test"), [10, 11, 13]);
         assert_eq!(step_lines(PR, "nope"), Vec::<usize>::new());
@@ -767,12 +829,13 @@ mod tests {
         assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
     }
 
-    #[test]
-    fn plan_reads_workflows_at_rev() {
-        let dir = std::env::temp_dir().join(format!("lkc-workflow-{}-rev", std::process::id()));
+    /// A repo whose HEAD has `pr.yml` (echo old) and a Dockerfile for job `test`; the working tree then drifts from HEAD.
+    fn temp_repo(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lkc-workflow-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".github/workflows")).unwrap();
         std::fs::create_dir_all(dir.join(".looka/ci")).unwrap();
+        std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
         let wf = dir.join(".github/workflows/pr.yml");
         std::fs::write(&wf, "name: CI\non: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo old\n").unwrap();
         std::fs::write(dir.join(".looka/ci/test.Dockerfile"), "FROM scratch\n").unwrap();
@@ -782,7 +845,12 @@ mod tests {
         sh(&dir, &["commit", "-q", "-m", "init"]);
         std::fs::write(&wf, std::fs::read_to_string(&wf).unwrap().replace("echo old", "echo new")).unwrap();
         std::fs::write(dir.join(".github/workflows/untracked.yml"), "on: pull_request\njobs:\n  x:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo x\n").unwrap();
+        dir
+    }
 
+    #[test]
+    fn plan_reads_workflows_at_rev() {
+        let dir = temp_repo("rev");
         let l = plan(&dir, "HEAD", &Map::new()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(l.len(), 1, "the untracked workflow is not at HEAD");
@@ -791,6 +859,16 @@ mod tests {
         assert_eq!(script, "echo old");
         assert_eq!(l[0].dockerfile.as_deref(), Some(".looka/ci/test.Dockerfile"));
         assert!(plan(&dir, "HEAD", &Map::new()).is_err(), "not a repository any more");
+    }
+
+    #[test]
+    fn plan_finds_the_repo_from_a_subdirectory_root() {
+        let dir = temp_repo("subdir");
+        let l = plan(&dir.join("sub/deep"), "HEAD", &Map::new()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].workflow, ".github/workflows/pr.yml");
+        assert_eq!(l[0].dockerfile.as_deref(), Some(".looka/ci/test.Dockerfile"));
     }
 
     #[test]
