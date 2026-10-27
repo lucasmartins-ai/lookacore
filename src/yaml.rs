@@ -1,7 +1,7 @@
 //! Just enough YAML for CI workflow files: block maps and sequences, plain scalars (multi-line ones folded) and
-//! one-line quoted ones, `|`/`>` block scalars, one-level flow `[a, b]` / `{a: b}`, comments. Everything becomes a JSON
-//! value (scalars stay strings). A line it can't read makes the whole parse `Null`, never a shorter document: `lkc ci`
-//! would otherwise plan fewer steps and jobs than GitHub runs, and pass.
+//! one-line quoted ones, `|`/`>` block scalars (as values and as items), one-level flow `[a, b]` / `{a: b}`, comments,
+//! a `...` document end. Everything becomes a JSON value (scalars stay strings). A line it can't read makes the whole
+//! parse `Null`, never a shorter document: `lkc ci` would otherwise plan fewer steps and jobs than GitHub runs, and pass.
 // ponytail: no anchors, aliases, tags, multi-document, multi-line quoted scalars or nested flow; workflows rarely use
 // them, and `lkc ci` reports a workflow it can't parse as `unsupported-yaml`. Upgrade path: a YAML crate.
 
@@ -30,6 +30,7 @@ fn strip_comment(s: &str) -> &str {
 pub fn parse(src: &str) -> Value {
     let lines: Vec<Line> = src
         .lines()
+        .take_while(|raw| raw.trim_end() != "...") // the end of the document
         .map(|raw| {
             let ind = raw.len() - raw.trim_start().len();
             Line { ind, text: strip_comment(raw.trim_start()).to_string(), raw }
@@ -161,10 +162,15 @@ fn block_scalar(lines: &[Line], i: &mut usize, ind: usize, folded: bool) -> Valu
     Value::String(if folded { body.join(" ") } else { body.join("\n") })
 }
 
-/// The scalar that starts with `first` and, when it is plain, goes on over the lines at column `min` or deeper, folded
-/// as YAML folds it: a line break becomes a space, each blank line between two lines a `\n`. A comment or a `key:` line
-/// ends it, and is left unread, so the parse fails (YAML rejects both there); so do the lines of a quoted scalar.
+/// The scalar that starts with `first` (a `|`/`>` block scalar's header, too) and, when it is plain, goes on over the
+/// lines at column `min` or deeper, folded as YAML folds it: a line break becomes a space, each blank line between two
+/// lines a `\n`. A comment or a `key:` line ends it, and is left unread, so the parse fails (YAML rejects both there);
+/// so do the lines of a quoted scalar.
 fn plain(lines: &[Line], i: &mut usize, min: usize, first: &str) -> Value {
+    if first.starts_with(['|', '>']) {
+        // not plain: a block scalar (`- |`), whose lines sit deeper than what holds it
+        return block_scalar(lines, i, min.saturating_sub(1), first.starts_with('>'));
+    }
     let mut s = first.to_string();
     let (mut j, mut gap) = (*i, 0);
     while let Some(l) = lines.get(j).filter(|_| !first.starts_with(['"', '\'', '[', '{'])) {
@@ -233,6 +239,21 @@ mod tests {
         assert_eq!(y["b"], serde_json::json!(["x y", "z"]));
         assert_eq!(y["c"], "wrapped under its key");
         assert_eq!(y["d"], "1");
+    }
+
+    /// `- |` and `- >` items are block scalars, as after a key; never `| …` text.
+    #[test]
+    fn block_scalar_sequence_items() {
+        let y = parse("a:\n  - |\n    one\n    two\n  - >\n    ./x.sh\n    --flag\n  - plain\nb: 1\n");
+        assert_eq!(y["a"], serde_json::json!(["one\ntwo", "./x.sh --flag", "plain"]));
+        assert_eq!(y["b"], "1");
+    }
+
+    /// `...` ends the document: what follows it is not read.
+    #[test]
+    fn a_document_end_marker_ends_the_document() {
+        assert_eq!(parse("a: 1\n...\n"), serde_json::json!({"a": "1"}));
+        assert_eq!(parse("a: 1\nb: |\n  x\n...\n  not: read\n"), serde_json::json!({"a": "1", "b": "x"}));
     }
 
     /// What this parser can't read makes the whole parse fail, never a shorter document: a multi-line quoted scalar,
