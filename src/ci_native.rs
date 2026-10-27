@@ -316,10 +316,10 @@ fn facts(json: &str) -> Option<Map<String, Value>> {
 }
 
 /// What GitHub's API says of the origin repository that git doesn't: `private` and `visibility`, for
-/// `github.event.repository`. From `~/.config/lkc/ci-repo/<owner>/<name>.json` when it is cached there, else from `gh
-/// api` when gh is on PATH, then cached for later and offline runs (its dirs 0700; the file holds nothing secret).
-/// Neither: none, so unknown. Nothing under `ci-repo` is read or written through a symlink.
-// ponytail: a cached answer is kept for good; a repo that changes visibility needs its file removed
+/// `github.event.repository`. From `gh api` when gh is on PATH and answers within 10 s, then cached in
+/// `~/.config/lkc/ci-repo/<owner>/<name>.json` (its dirs 0700; the file holds nothing secret); else from that cache, for
+/// offline runs. Neither: none, so unknown. Under `ci-repo`, only real dirs and a regular file are used: no symlink,
+/// and no FIFO, which would hang the read or the write.
 fn repo_facts(root: &Path) -> Map<String, Value> {
     let slug = workflow::git_line(root, &["config", "--get", "remote.origin.url"]).map(|u| workflow::repo_slug(&u)).unwrap_or_default();
     let plain = |p: &str| !p.is_empty() && !matches!(p, "." | "..") && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
@@ -328,19 +328,22 @@ fn repo_facts(root: &Path) -> Map<String, Value> {
     let file = dirs[1].join(format!("{name}.json"));
     let is_dir = |d: &PathBuf| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir()); // a symlink is not
     let cached = || {
-        let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&file).ok()?;
+        // O_NONBLOCK: opening a FIFO waits for a writer otherwise
+        use std::io::Read;
+        let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&file).ok()?;
+        if !f.metadata().ok()?.is_file() {
+            return None;
+        }
         let mut text = String::new();
-        std::io::Read::read_to_string(&mut f, &mut text).ok()?;
+        f.take(4096).read_to_string(&mut text).ok()?; // two fields: anything longer is not lkc's
         facts(&text)
     };
-    if let Some(f) = dirs.iter().all(is_dir).then(cached).flatten() {
-        return f;
-    }
-    // no gh on PATH, gh failing or offline: unknown; 10 s at most, as a push waits on it
+    // gh first, so a cache that went stale only matters offline; 10 s at most, as a push waits on it
     let gh = ci_run::feed(Command::new("gh").args(["api", &format!("repos/{owner}/{name}"), "--jq", "{private: .private, visibility: .visibility}"]), b"", Instant::now() + Duration::from_secs(10));
-    let Some(f) = gh.ok().and_then(|out| facts(&out)) else { return Map::new() };
+    let Some(f) = gh.ok().and_then(|out| facts(&out)) else { return dirs.iter().all(is_dir).then(cached).flatten().unwrap_or_default() };
     let made = |d: &PathBuf| is_dir(d) || (std::fs::symlink_metadata(d).is_err() && std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d).is_ok());
-    if dirs.iter().all(made) {
+    let file_ok = std::fs::symlink_metadata(&file).map_or(true, |m| m.is_file()); // opening a FIFO to write waits too
+    if dirs.iter().all(made) && file_ok {
         let _ = safe::write(&file, Value::Object(f.clone()).to_string().as_bytes()); // refuses a symlink at the file
     }
     f

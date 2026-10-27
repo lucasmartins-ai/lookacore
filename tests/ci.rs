@@ -609,10 +609,41 @@ fn the_repo_visibility_comes_from_gh_then_from_its_cache() {
     fake_gh(&home, "exit 1\n");
     let calls = log().lines().count();
     let (_, v) = ci_json(&dir, &home, &[]);
-    assert_eq!((legs_os(&v).len(), log().lines().count()), (1, calls), "offline: the cache answers, gh is not asked");
+    assert_eq!((legs_os(&v).len(), log().lines().count()), (1, calls + 1), "offline: gh is asked, then the cache answers");
     std::fs::write(&cache, "{\"private\":false,\"visibility\":\"public\"}").unwrap();
     let (_, v) = ci_json(&dir, &home, &[]);
     assert_eq!(legs_os(&v).iter().map(|l| l.0.clone()).collect::<Vec<_>>(), [json!("windows-latest"), json!("windows-2022")], "a public repo: {v}");
+    fake_gh(&home, "echo '{\"private\":true,\"visibility\":\"private\"}'\n");
+    let (_, v) = ci_json(&dir, &home, &[]);
+    assert_eq!(legs_os(&v).len(), 1, "gh's answer beats a stale cache: {v}");
+    assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&cache).unwrap()).unwrap()["private"], json!(true), "and replaces it");
+    done(&dir, &home);
+}
+
+/// A FIFO at the cache path is neither read nor written: either would hang the pre-push hook. With gh failing, only the
+/// cache could answer, and a FIFO is none; with gh answering, its answer stands and nothing is cached.
+#[test]
+fn the_repo_visibility_cache_is_never_a_fifo() {
+    let (dir, home) = wf_repo("visfifo", VISIBILITY_MATRIX);
+    let cache = home.join(".config/lkc/ci-repo/acme/visfifo.json");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    assert!(Command::new("mkfifo").arg(&cache).status().unwrap().success());
+    let within = |secs: u64| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_lkc")).args(["ci", "--json"]).current_dir(&dir).env("HOME", &home).env("PATH", fake_path(&home, None)).stdout(Stdio::piped()).spawn().unwrap();
+        let t = std::time::Instant::now();
+        while c.try_wait().unwrap().is_none() {
+            if t.elapsed().as_secs() > secs {
+                let _ = c.kill();
+                let _ = c.wait();
+                panic!("lkc ci hung on the FIFO");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        serde_json::from_str::<Value>(&String::from_utf8_lossy(&c.wait_with_output().unwrap().stdout)).unwrap()
+    };
+    assert_eq!(legs_os(&within(20))[0].1, json!("not-run"));
+    fake_gh(&home, "echo '{\"private\":true,\"visibility\":\"private\"}'\n");
+    assert_eq!(legs_os(&within(20)), [(json!("windows-latest"), json!("github-only"), Value::Null)]);
     done(&dir, &home);
 }
 
