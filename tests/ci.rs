@@ -62,7 +62,7 @@ fn repo(name: &str) -> PathBuf {
 }
 
 fn leg_of(dir: &Path) -> Leg {
-    let mut legs = workflow::plan(dir, "HEAD", &Map::new(), &Map::new(), &mut vec![]).unwrap();
+    let mut legs = workflow::plan(dir, "HEAD", &Map::new(), &Map::new(), &Map::new(), &mut vec![]).unwrap();
     assert_eq!(legs.len(), 1);
     legs.remove(0)
 }
@@ -333,10 +333,29 @@ fn secrets_file(home: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
     path
 }
 
+/// A `gh` first on PATH for `lkc ci` in `home` (`fake_path`), running `script` after it logs its arguments to
+/// `<home>/gh.log`: tests never reach the real gh.
+fn fake_gh(home: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = home.join("fakebin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("gh"), format!("#!/bin/sh\necho \"$@\" >> \"$HOME/gh.log\"\n{script}")).unwrap();
+    std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// `path` (or this process's PATH) behind `<home>/fakebin`, whose `gh` fails unless a test put another there.
+fn fake_path(home: &Path, path: Option<&str>) -> String {
+    if !home.join("fakebin/gh").exists() {
+        fake_gh(home, "exit 1\n");
+    }
+    format!("{}:{}", home.join("fakebin").display(), path.map_or_else(|| std::env::var("PATH").unwrap_or_default(), str::to_string))
+}
+
 /// `lkc ci <args>` in `dir` with HOME at `home`, plus `env`.
 fn lkc_ci_output(dir: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_lkc"));
-    c.arg("ci").args(args).current_dir(dir).env("HOME", home).envs(env.iter().copied());
+    let path = fake_path(home, env.iter().find(|(k, _)| *k == "PATH").map(|(_, v)| *v));
+    c.arg("ci").args(args).current_dir(dir).env("HOME", home).envs(env.iter().copied()).env("PATH", path);
     if let (Some(h), None) = (std::env::var_os("HOME"), std::env::var_os("DOCKER_CONFIG")) {
         c.env("DOCKER_CONFIG", Path::new(&h).join(".docker")); // the docker CLI's context lives in the real HOME
     }
@@ -526,6 +545,63 @@ fn a_job_an_empty_var_turns_off_is_noted_on_stderr() {
     assert_eq!(err, "lkc ci: .github/workflows/ci.yml: job off is skipped, its if: false; var DEPLOY was empty\n", "one note, for the dropped job only");
     let o = lkc_ci_output(&dir, &home, &["--json"], &[]);
     assert_eq!(String::from_utf8_lossy(&o.stderr), "", "json mode prints no note");
+    done(&dir, &home);
+}
+
+/// The visibility matrix of LookADev's repos: every OS for a public repo (or a tag), ubuntu only for a private one.
+/// Here every leg it plans is GitHub's, so nothing runs.
+const VISIBILITY_MATRIX: &str = "on: pull_request\njobs:\n  t:\n    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: ${{ fromJSON((!github.event.repository.private || startsWith(github.ref, 'refs/tags/')) && '[\"windows-latest\",\"windows-2022\"]' || '[\"windows-latest\"]') }}\n    steps:\n      - run: echo hi\n";
+
+fn legs_os(v: &Value) -> Vec<(Value, Value, Value)> {
+    v["legs"].as_array().unwrap().iter().map(|l| (l["matrix"]["os"].clone(), l["where"].clone(), l["reason"].clone())).collect()
+}
+
+/// `github.event.repository.private` and `.visibility` come from `gh api repos/<owner>/<name>`, cached in
+/// `~/.config/lkc/ci-repo/<owner>/<name>.json` (its dirs 0700) for later and offline runs, which don't ask gh again.
+/// With neither, it is unknown, and a matrix that reads it is not planned rather than guessed.
+#[test]
+fn the_repo_visibility_comes_from_gh_then_from_its_cache() {
+    let (dir, home) = wf_repo("visibility", VISIBILITY_MATRIX);
+    let cache = home.join(".config/lkc/ci-repo/acme/visibility.json");
+    let log = || std::fs::read_to_string(home.join("gh.log")).unwrap_or_default();
+    let (_, v) = ci_json(&dir, &home, &[]);
+    assert_eq!(legs_os(&v), [(Value::Null, json!("not-run"), json!("matrix unknown locally: github.event.repository.private"))], "gh fails, nothing cached: {v}");
+    assert!(!cache.exists());
+    fake_gh(&home, "echo '{\"private\":true,\"visibility\":\"private\"}'\n");
+    let (_, v) = ci_json(&dir, &home, &[]);
+    assert_eq!(legs_os(&v), [(json!("windows-latest"), json!("github-only"), Value::Null)], "a private repo: {v}");
+    assert!(log().lines().last().is_some_and(|l| l.starts_with("api repos/acme/visibility ")), "{}", log());
+    assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&cache).unwrap()).unwrap(), json!({"private": true, "visibility": "private"}));
+    use std::os::unix::fs::PermissionsExt;
+    for d in [cache.parent().unwrap(), cache.parent().unwrap().parent().unwrap()] {
+        assert_eq!(std::fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700, "{}", d.display());
+    }
+    fake_gh(&home, "exit 1\n");
+    let calls = log().lines().count();
+    let (_, v) = ci_json(&dir, &home, &[]);
+    assert_eq!((legs_os(&v).len(), log().lines().count()), (1, calls), "offline: the cache answers, gh is not asked");
+    std::fs::write(&cache, "{\"private\":false,\"visibility\":\"public\"}").unwrap();
+    let (_, v) = ci_json(&dir, &home, &[]);
+    assert_eq!(legs_os(&v).iter().map(|l| l.0.clone()).collect::<Vec<_>>(), [json!("windows-latest"), json!("windows-2022")], "a public repo: {v}");
+    done(&dir, &home);
+}
+
+/// The cache is never read or written through a symlink.
+#[test]
+fn the_repo_visibility_cache_is_not_followed_through_a_symlink() {
+    let (dir, home) = wf_repo("vislink", VISIBILITY_MATRIX);
+    let cache = home.join(".config/lkc/ci-repo/acme/vislink.json");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    let outside = home.join("outside.json");
+    std::fs::write(&outside, "{\"private\":false,\"visibility\":\"public\"}").unwrap();
+    std::os::unix::fs::symlink(&outside, &cache).unwrap();
+    let (_, v) = ci_json(&dir, &home, &[]);
+    assert_eq!(legs_os(&v)[0].1, json!("not-run"), "the link is not read: {v}");
+    fake_gh(&home, "echo '{\"private\":true,\"visibility\":\"private\"}'\n");
+    let (_, v) = ci_json(&dir, &home, &[]);
+    assert_eq!(legs_os(&v), [(json!("windows-latest"), json!("github-only"), Value::Null)], "{v}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{\"private\":false,\"visibility\":\"public\"}", "not written through the link");
+    assert!(std::fs::symlink_metadata(&cache).unwrap().file_type().is_symlink());
     done(&dir, &home);
 }
 
@@ -833,7 +909,7 @@ fn sigint_kills_native_steps() {
     let (dir, home) = wf_repo("sigint", wf);
     let tmp = home.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
-    let mut lkc = Command::new(env!("CARGO_BIN_EXE_lkc")).args(["ci", "--json"]).current_dir(&dir).env("HOME", &home).env("TMPDIR", &tmp).env(NO_DOCKER.0, NO_DOCKER.1).stdout(Stdio::null()).spawn().unwrap();
+    let mut lkc = Command::new(env!("CARGO_BIN_EXE_lkc")).args(["ci", "--json"]).current_dir(&dir).env("HOME", &home).env("PATH", fake_path(&home, None)).env("TMPDIR", &tmp).env(NO_DOCKER.0, NO_DOCKER.1).stdout(Stdio::null()).spawn().unwrap();
     let pid_file = home.join("sleep.pid");
     let sleep: i32 = (0..400)
         .find_map(|_| {

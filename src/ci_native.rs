@@ -313,6 +313,45 @@ fn env_file(root: &Path, dir: &str, private: bool) -> Result<Map<String, Value>,
     Ok(lines.filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_string(), Value::from(v))).collect())
 }
 
+/// `private` (a bool) and `visibility` (public, private or internal) of a `gh api repos/<owner>/<name>` answer, both or
+/// none.
+fn facts(json: &str) -> Option<Map<String, Value>> {
+    let v: Value = serde_json::from_str(json.trim()).ok()?;
+    let (private, visibility) = (v["private"].as_bool()?, v["visibility"].as_str()?);
+    matches!(visibility, "public" | "private" | "internal").then(|| [("private", Value::from(private)), ("visibility", visibility.into())].into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+/// What GitHub's API says of the origin repository that git doesn't: `private` and `visibility`, for
+/// `github.event.repository`. From `~/.config/lkc/ci-repo/<owner>/<name>.json` when it is cached there, else from `gh
+/// api` when gh is on PATH, then cached for later and offline runs (its dirs 0700; the file holds nothing secret).
+/// Neither: none, so unknown. Nothing under `ci-repo` is read or written through a symlink.
+// ponytail: a cached answer is kept for good; a repo that changes visibility needs its file removed
+fn repo_facts(root: &Path) -> Map<String, Value> {
+    let slug = workflow::git_line(root, &["config", "--get", "remote.origin.url"]).map(|u| workflow::repo_slug(&u)).unwrap_or_default();
+    let plain = |p: &str| !p.is_empty() && !matches!(p, "." | "..") && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let (Some((owner, name)), Some(home)) = (slug.split_once('/').filter(|(o, n)| plain(o) && plain(n)), std::env::var_os("HOME")) else { return Map::new() };
+    let dirs = [Path::new(&home).join(".config/lkc/ci-repo"), Path::new(&home).join(".config/lkc/ci-repo").join(owner)];
+    let file = dirs[1].join(format!("{name}.json"));
+    let is_dir = |d: &PathBuf| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir()); // a symlink is not
+    let cached = || {
+        let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&file).ok()?;
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut f, &mut text).ok()?;
+        facts(&text)
+    };
+    if let Some(f) = dirs.iter().all(is_dir).then(cached).flatten() {
+        return f;
+    }
+    // no gh on PATH, gh failing or offline: unknown; 10 s at most, as a push waits on it
+    let gh = ci_run::feed(Command::new("gh").args(["api", &format!("repos/{owner}/{name}"), "--jq", "{private: .private, visibility: .visibility}"]), b"", Instant::now() + Duration::from_secs(10));
+    let Some(f) = gh.ok().and_then(|out| facts(&out)) else { return Map::new() };
+    let made = |d: &PathBuf| is_dir(d) || (std::fs::symlink_metadata(d).is_err() && std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d).is_ok());
+    if dirs.iter().all(made) {
+        let _ = safe::write(&file, Value::Object(f.clone()).to_string().as_bytes()); // refuses a symlink at the file
+    }
+    f
+}
+
 /// `secrets.*`: `~/.config/lkc/ci-secrets/<owner>/<name>.env`, mode 0600.
 pub fn secrets(root: &Path) -> Result<Map<String, Value>, String> {
     env_file(root, "ci-secrets", true)
@@ -393,7 +432,7 @@ fn legs(root: &Path, rev: &str, report: &mut Report) -> Result<Vec<LegResult>, S
     let (_, sha) = ci_run::commit(root, rev)?;
     report.rev = sha.clone();
     let secrets = secrets(root)?;
-    let legs = workflow::plan(root, &sha, &secrets, &vars(root)?, &mut report.notes)?;
+    let legs = workflow::plan(root, &sha, &secrets, &vars(root)?, &repo_facts(root), &mut report.notes)?;
     if legs.is_empty() {
         return Err("no workflow runs on pull_request".into());
     }
@@ -483,6 +522,15 @@ mod tests {
         assert_eq!(mismatch("node", Some("22"), "").as_deref(), Some("host node version unknown"), "no node on the host");
         assert_eq!(mismatch("rust", Some("stable"), ""), None, "a channel: any host toolchain");
         assert_eq!(mismatch("rust", Some("1.80"), "rustc 1.97.1 (8bab26f4f 2026-07-14)").as_deref(), Some("host rust 1.97.1 != 1.80"));
+    }
+
+    /// Only a `private` bool and a known `visibility` are taken from gh's answer (or the cache), and nothing else.
+    #[test]
+    fn repo_facts_are_a_private_bool_and_a_visibility() {
+        assert_eq!(facts("{\"private\":true,\"visibility\":\"internal\",\"x\":1}\n").map(Value::Object), Some(serde_json::json!({"private": true, "visibility": "internal"})));
+        for bad in ["", "null", "{\"private\":\"true\",\"visibility\":\"private\"}", "{\"private\":false}", "{\"private\":false,\"visibility\":\"secret\"}"] {
+            assert_eq!(facts(bad), None, "{bad}");
+        }
     }
 
     /// A setup action lkc can't check on this host (java, dotnet, ruby, …) is skipped, and nothing after it runs: the

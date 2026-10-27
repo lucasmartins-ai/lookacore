@@ -97,7 +97,7 @@ pub fn docker(args: &[&str]) -> Result<String, String> {
 
 /// `c` with `input` on its stdin, until `deadline`: its stdout, or `Err("timeout")` with `c` killed once the deadline
 /// passes. Only for commands that read all of `input` before writing much.
-fn feed(c: &mut Command, input: &[u8], deadline: Instant) -> Result<String, String> {
+pub fn feed(c: &mut Command, input: &[u8], deadline: Instant) -> Result<String, String> {
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", c.get_program().to_string_lossy()))?;
     let _ = child.stdin.take().map(|mut i| i.write_all(input)); // dropped here: EOF
     let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));

@@ -814,21 +814,25 @@ fn gh_login() -> String {
 }
 
 /// Plans every workflow under `.github/workflows` as it is at `rev`, read with `git ls-tree` and `git show`, never
-/// from the working tree: the uncommitted edits are not what a push sends. `notes` gets what no leg can carry (`legs`).
-pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>, vars: &Map<String, Value>, notes: &mut Vec<String>) -> Result<Vec<Leg>, String> {
+/// from the working tree: the uncommitted edits are not what a push sends. `repo` is what GitHub's API says of the
+/// repository (`private`, `visibility`), for `github.event.repository`. `notes` gets what no leg can carry (`legs`).
+pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>, vars: &Map<String, Value>, repo: &Map<String, Value>, notes: &mut Vec<String>) -> Result<Vec<Leg>, String> {
     if rev.is_empty() || rev.starts_with('-') {
         return Err(format!("{rev}: not a revision"));
     }
     let sha = git_line(root, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).map_err(|_| format!("{rev}: not a commit in {}", root.display()))?;
     let dockerfiles: Vec<String> = ls_tree(root, &sha, ".looka/ci")?.iter().filter_map(|p| p.strip_prefix(".looka/ci/")?.strip_suffix(".Dockerfile")).map(str::to_string).collect();
-    let repo = git_line(root, &["config", "--get", "remote.origin.url"]).map(|u| repo_slug(&u)).unwrap_or_default();
+    let slug = git_line(root, &["config", "--get", "remote.origin.url"]).map(|u| repo_slug(&u)).unwrap_or_default();
     // the PR's branch: the checked-out one when `rev` is its tip, else the one branch whose tip `rev` is
     let checked_out = || git_line(root, &["symbolic-ref", "-q", "--short", "HEAD"]).ok().filter(|_| git_line(root, &["rev-parse", "HEAD"]).is_ok_and(|h| h == sha));
     let only = || git_line(root, &["for-each-ref", "--points-at", &sha, "--format=%(refname:short)", "refs/heads/"]).ok().filter(|b| !b.is_empty() && !b.contains('\n'));
     let head_ref = checked_out().or_else(only).unwrap_or_default();
     // the PR's base: the repo's default branch, as `origin/HEAD` has it
     let base_ref = git_line(root, &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"]).ok().and_then(|r| r.strip_prefix("origin/").map(str::to_string)).unwrap_or_default();
-    let ctx = Ctx { vars: vars.clone(), ..pr_ctx(&sha, &repo, &head_ref, &base_ref, &gh_login(), secrets.clone()) };
+    let mut ctx = Ctx { vars: vars.clone(), ..pr_ctx(&sha, &slug, &head_ref, &base_ref, &gh_login(), secrets.clone()) };
+    if let Some(Value::Object(r)) = ctx.github.get_mut("event").and_then(|e| e.get_mut("repository")) {
+        r.extend(repo.clone());
+    }
     let mut out = vec![];
     for path in ls_tree(root, &sha, ".github/workflows")?.into_iter().filter(|p| p.ends_with(".yml") || p.ends_with(".yaml")) {
         let src = git(root, &["show", &format!("{sha}:{path}")])?;
@@ -1345,14 +1349,14 @@ mod tests {
     #[test]
     fn plan_reads_workflows_at_rev() {
         let dir = temp_repo("rev");
-        let l = plan(&dir, "HEAD", &Map::new(), &Map::new(), &mut vec![]).unwrap();
+        let l = plan(&dir, "HEAD", &Map::new(), &Map::new(), &Map::new(), &mut vec![]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(l.len(), 1, "the untracked workflow is not at HEAD");
         assert_eq!(l[0].workflow, ".github/workflows/pr.yml");
         let StepKind::Run { script, .. } = &l[0].steps[0].kind else { panic!() };
         assert_eq!(script, "echo old");
         assert_eq!(l[0].dockerfile.as_deref(), Some(".looka/ci/test.Dockerfile"));
-        assert!(plan(&dir, "HEAD", &Map::new(), &Map::new(), &mut vec![]).is_err(), "not a repository any more");
+        assert!(plan(&dir, "HEAD", &Map::new(), &Map::new(), &Map::new(), &mut vec![]).is_err(), "not a repository any more");
     }
 
     /// The base is `origin/HEAD`'s branch, unknown without it. The head is the checked-out branch when `rev` is HEAD,
@@ -1361,7 +1365,7 @@ mod tests {
     fn plan_reads_the_branches_from_local_refs() {
         let dir = temp_repo("refs");
         let refs = |rev: &str| {
-            let l = plan(&dir, rev, &Map::new(), &Map::new(), &mut vec![]).unwrap();
+            let l = plan(&dir, rev, &Map::new(), &Map::new(), &Map::new(), &mut vec![]).unwrap();
             (l[0].github.get("head_ref").cloned(), l[0].github.get("base_ref").cloned())
         };
         sh(&dir, &["checkout", "-q", "-b", "feat"]);
@@ -1379,7 +1383,7 @@ mod tests {
     #[test]
     fn plan_finds_the_repo_from_a_subdirectory_root() {
         let dir = temp_repo("subdir");
-        let l = plan(&dir.join("sub/deep"), "HEAD", &Map::new(), &Map::new(), &mut vec![]).unwrap();
+        let l = plan(&dir.join("sub/deep"), "HEAD", &Map::new(), &Map::new(), &Map::new(), &mut vec![]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].workflow, ".github/workflows/pr.yml");
@@ -1388,7 +1392,7 @@ mod tests {
 
     #[test]
     fn plan_refuses_an_option_as_rev() {
-        let e = plan(std::path::Path::new("."), "--output=/tmp/x", &Map::new(), &Map::new(), &mut vec![]).unwrap_err();
+        let e = plan(std::path::Path::new("."), "--output=/tmp/x", &Map::new(), &Map::new(), &Map::new(), &mut vec![]).unwrap_err();
         assert!(e.contains("--output"), "{e}");
     }
 
