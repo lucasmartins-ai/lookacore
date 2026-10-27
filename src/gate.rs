@@ -131,8 +131,9 @@ pub fn gate(root: Option<PathBuf>, hook: &str, timeout: Duration, require_trust:
         }
         return 0;
     }
-    // a write the gate can't make safely (a .looka symlink) leaves the change unverified: refuse, exit 2. Not to a Stop
-    // hook already re-run after a block, though: exit 2 makes Claude Code continue, so it would loop on the same refusal
+    // a write under .looka the gate can't make (a .looka symlink, a .gitignore it can't create, any other write error)
+    // leaves the change unverified: refuse, exit 2. Not to a Stop hook already re-run after a block, though: exit 2
+    // makes Claude Code continue, so it would loop on the same refusal
     let looping = hook == "claude" && input["stop_hook_active"] == true;
     let refuse = |e: String| {
         eprintln!("lkc gate: NOT VERIFIED: {e}");

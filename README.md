@@ -77,7 +77,7 @@ lkc outline src/cart.rs
 lkc impact src/pricing.rs                 # who uses it; tests that import it (import graph, 3 hops)
 lkc impact --changed                      # same, for uncommitted git changes
 lkc impact --base origin/main             # same, for the commits since the merge-base with that ref too
-lkc verify                                # typecheck + lint + test; exit 1 on FAIL
+lkc verify                                # typecheck + lint + test; exit 1 on FAIL, 2 when not verified
 lkc verify --kinds test --component dashboard
 lkc verify --changed                      # only tests affected by uncommitted changes; failures that also
                                             # happen on a pristine HEAD clone are marked pre-existing
@@ -92,7 +92,8 @@ lkc probe                                 # web: start the dev server (or serve 
 cargo build 2>&1 | lkc diagnose
 ```
 
-Every command takes `--root DIR` and `--json`.
+Every command takes `--root DIR` and `--json`. `verify`, `probe` and the gate exit 2 (not verified) when they can't
+write under `.looka/`, for any reason: a `.looka` symlink, a `.looka/.gitignore` they can't create, a full disk.
 
 ## MCP (Claude Code, Codex, Cursor, any MCP client)
 

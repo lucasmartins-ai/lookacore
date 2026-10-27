@@ -37,7 +37,8 @@ usage: looka <command> [args] [--root DIR] [--json]
   impact --changed            same, for uncommitted git changes
   impact --base REF           same, for the commits since the merge-base with REF plus uncommitted changes
   verify [--kinds a,b] [--component DIR] [--timeout SECS] [--changed] [--base REF] [--ci]
-                              run discovered checks (default typecheck,lint,test); exit 1 on FAIL
+                              run discovered checks (default typecheck,lint,test); exit 1 on FAIL, 2 when
+                              not verified (any error writing its evidence under .looka included)
                               --changed: only the tests affected by uncommitted changes
                               --base REF: --changed over the commits since the merge-base with REF too,
                               failures attributed against that merge-base (pre-push, CI)
@@ -45,7 +46,8 @@ usage: looka <command> [args] [--root DIR] [--json]
                               free port, DB setup steps such as migrations) from .github/workflows
   probe [--component DIR] [--pages N] [--ci]
                               run it and observe: start the web app (or serve index.html) and crawl it,
-                              or run a Godot game headless; exit 1 on FAIL
+                              or run a Godot game headless; exit 1 on FAIL, 2 when not verified (any error
+                              writing under .looka included)
   assets                      models/textures/audio: size, triangles, compression, budget for the target
                               engine (web, godot, unity, unreal), who uses each asset, missing refs
   assets inspect <file.blend> Blender scene: triangles after modifiers, materials, missing textures, scale
@@ -59,7 +61,8 @@ usage: looka <command> [args] [--root DIR] [--json]
                               trusts too); the list is ~/.config/lookacore/trusted
   gate [--hook claude|claude-start|git] [--require-trust]
                               verify --changed for the agent: blocks Claude Code from finishing, or git
-                              from committing, while the changes introduce failures
+                              from committing, while the changes introduce failures; exit 2 (not verified)
+                              when it can't write its state under .looka, for any reason
   ci [--rev REV]              run the pull_request jobs of .github/workflows at REV (default HEAD) before a
                               push: ubuntu-* legs in Docker, macos-* legs on this Mac, windows-* left to GitHub;
                               secrets from ~/.config/lkc/ci-secrets/<owner>/<name>.env (mode 0600),
