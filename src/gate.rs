@@ -36,14 +36,16 @@ fn load(root: &Path) -> Value {
     std::fs::read_to_string(state_path(root)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}))
 }
 
-fn save(root: &Path, v: &Value) {
-    let _ = std::fs::create_dir_all(root.join(".looka"));
+/// Err when `.looka` is a symlink or can't be created: the gate has nowhere safe to record its state, so it refuses.
+fn save(root: &Path, v: &Value) -> Result<(), String> {
+    crate::safe::looka_dir(root, "")?;
     // self-ignoring, as verify's evidence dir is: the plugin runs the gate in repos `lkc init` never touched
     let gi = root.join(".looka/.gitignore");
     if !gi.exists() {
         let _ = std::fs::write(gi, "*\n");
     }
     let _ = std::fs::write(state_path(root), v.to_string());
+    Ok(())
 }
 
 /// Repos the user chose to let the gate run in (`lkc trust`, `lkc init`): one git toplevel per line.
@@ -135,10 +137,17 @@ pub fn gate(root: Option<PathBuf>, hook: &str, timeout: Duration, require_trust:
         }
         return 0;
     }
+    // a write the gate can't make safely (a .looka symlink) leaves the change unverified: refuse, exit 2
+    let refuse = |e: String| {
+        eprintln!("lkc gate: NOT VERIFIED: {e}");
+        2
+    };
     if hook == "claude-start" {
         // what was already uncommitted before the agent started is the owner's work, not the agent's
         state["sessions"][&session] = json!(fp);
-        save(&root, &state);
+        if let Err(e) = save(&root, &state) {
+            return refuse(e);
+        }
         // the Stop-hook check otherwise clones HEAD and re-runs the typecheck there (about a minute on a Next.js
         // app whose HEAD has type errors); its own process group, so it outlives this hook without holding it open
         if let Ok(exe) = std::env::current_exe() {
@@ -177,7 +186,10 @@ pub fn gate(root: Option<PathBuf>, hook: &str, timeout: Duration, require_trust:
     let map = detect::detect(&root);
     let changed = run::Changed { tests: impact::impact(&root, &map, &files).tests, files, complete, base: None };
     let kinds: Vec<String> = run::DEFAULT_KINDS.iter().map(|s| s.to_string()).collect();
-    let r = run::verify(&root, &map, &kinds, None, Some(&changed), timeout);
+    let r = match run::verify(&root, &map, &kinds, None, Some(&changed), timeout) {
+        Ok(r) => r,
+        Err(e) => return refuse(e),
+    };
     // a changed source file no check that ran could read is unverified, not passed: a check elsewhere (cargo in the
     // root, tsc in web/) says nothing about a Python script or an api/ package whose pytest is missing. Docs, config
     // or assets alone still pass.
@@ -202,12 +214,16 @@ pub fn gate(root: Option<PathBuf>, hook: &str, timeout: Duration, require_trust:
             o.remove("blocked");
         }
         state["passed"] = json!(fp);
-        save(&root, &state);
+        if let Err(e) = save(&root, &state) {
+            return refuse(e);
+        }
         return 0;
     }
     state["blocked"] = json!(fp);
     state["blocks"] = json!(state["blocks"].as_u64().unwrap_or(0) + 1); // how often the gate intervened
-    save(&root, &state);
+    if let Err(e) = save(&root, &state) {
+        return refuse(e);
+    }
     let mut report = run::render(&r);
     if report.len() > 6000 {
         let cut = (0..=6000).rev().find(|i| report.is_char_boundary(*i)).unwrap_or(0);

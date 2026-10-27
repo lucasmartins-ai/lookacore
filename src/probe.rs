@@ -103,7 +103,10 @@ fn static_root(dir: &Path) -> Option<PathBuf> {
     ["", "public", "dist", "www", "web"].iter().map(|d| dir.join(d)).find(|d| d.join("index.html").is_file())
 }
 
-pub fn probe(root: &Path, map: &ProjectMap, component: Option<&str>, max_pages: usize, timeout: Duration) -> Probe {
+/// Err: the evidence can't be written inside the repo (a `.looka` symlink, a failed write), so nothing counts as verified.
+pub fn probe(root: &Path, map: &ProjectMap, component: Option<&str>, max_pages: usize, timeout: Duration) -> Result<Probe, String> {
+    // refuse before building, serving or launching anything
+    crate::safe::looka_dir(root, "evidence")?;
     let pick = |f: &dyn Fn(&Component) -> bool| {
         map.components.iter().filter(|c| component.is_none_or(|d| c.dir == d.trim_end_matches('/'))).find(|c| f(c))
     };
@@ -126,8 +129,8 @@ pub fn probe(root: &Path, map: &ProjectMap, component: Option<&str>, max_pages: 
             }
         }
     };
-    p.saved_to = save(root, &p).ok();
-    p
+    p.saved_to = Some(save(root, &p).map_err(|e| format!("could not save the evidence: {e}"))?);
+    Ok(p)
 }
 
 // ---------------------------------------------------------------- Godot
@@ -177,6 +180,11 @@ fn ios(root: &Path, c: &Component, timeout: Duration) -> Probe {
     let proj = c.manifest.trim_end_matches("/project.pbxproj").rsplit('/').next().unwrap_or("App.xcodeproj").to_string();
     let scheme = c.name.clone().unwrap_or_else(|| proj.trim_end_matches(".xcodeproj").to_string());
     let dd = ".looka/ios-dd";
+    // xcodebuild writes derived data there, relative to the component, whose own .looka may be a link
+    if let Err(e) = crate::safe::looka_dir(&root.join(&c.dir), "ios-dd") {
+        p.note = Some(e);
+        return p;
+    }
     let build = Cmd {
         kind: "probe",
         run: format!(
@@ -215,8 +223,13 @@ fn ios(root: &Path, c: &Component, timeout: Duration) -> Probe {
         p.note = Some("simctl install failed".into());
         return p;
     }
-    let evidence = root.join(".looka/evidence");
-    let _ = fs::create_dir_all(&evidence);
+    let evidence = match crate::safe::looka_dir(root, "evidence") {
+        Ok(d) => d,
+        Err(e) => {
+            p.note = Some(e);
+            return p;
+        }
+    };
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let launched_at = SystemTime::now();
     // --console-pty: the app gets a terminal, so Swift `print` is line-buffered and reaches us while it runs
@@ -602,8 +615,8 @@ fn browser_pass(root: &Path, base: &str, pages: &[Page]) -> Option<(Vec<Diagnost
     let (mut diags, visited, canvas) = js_errors(&bin, base, &html_pages(pages, 8), 12);
     source_map(base, &mut diags);
     let Some(target) = canvas.first().or(visited.first()) else { return Some((diags, visited, None)) };
-    let dir = root.join(".looka/evidence");
-    let _ = fs::create_dir_all(&dir);
+    // the final save reports why, and exits 2
+    let Ok(dir) = crate::safe::looka_dir(root, "evidence") else { return Some((diags, visited, None)) };
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let shot = dir.join(format!("shot-{ts}.png"));
     // a failed screenshot must not throw away the JS errors already collected
@@ -921,8 +934,7 @@ fn resolve(page: &str, link: &str) -> Option<String> {
 }
 
 fn save(root: &Path, p: &Probe) -> std::io::Result<String> {
-    let dir = root.join(".looka/evidence");
-    fs::create_dir_all(&dir)?;
+    crate::safe::looka_dir(root, "evidence").map_err(std::io::Error::other)?;
     let gi = root.join(".looka/.gitignore");
     if !gi.exists() {
         fs::write(gi, "*\n")?;

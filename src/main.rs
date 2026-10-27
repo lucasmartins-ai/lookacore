@@ -11,6 +11,7 @@ mod mcp;
 mod probe;
 mod ptbr;
 mod run;
+mod safe;
 mod yaml;
 
 use serde::Serialize;
@@ -187,7 +188,10 @@ fn main() {
                 });
                 run::Changed { tests: impact::impact(&root, &map, &files).tests, files, complete, base }
             });
-            let r = run::verify(&root, &map, &kinds, get("component").as_deref(), changed.as_ref(), timeout);
+            let r = run::verify(&root, &map, &kinds, get("component").as_deref(), changed.as_ref(), timeout).unwrap_or_else(|e| {
+                eprintln!("lkc verify: NOT VERIFIED: {e}");
+                exit(2)
+            });
             code = if r.ok { 0 } else { 1 };
             fmt(json, &r, || run::render(&r))
         }
@@ -203,7 +207,10 @@ fn main() {
             let timeout = Duration::from_secs(get("timeout").and_then(|t| t.parse().ok()).unwrap_or(600));
             let map = detect::detect(&root);
             let _ci = flags.contains_key("ci").then(|| ci_env(&root, &map)).flatten();
-            let p = probe::probe(&root, &map, get("component").as_deref(), pages, timeout);
+            let p = probe::probe(&root, &map, get("component").as_deref(), pages, timeout).unwrap_or_else(|e| {
+                eprintln!("lkc probe: NOT VERIFIED: {e}");
+                exit(2)
+            });
             code = if p.ok { 0 } else { 1 };
             fmt(json, &p, || probe::render(&p))
         }
@@ -238,7 +245,11 @@ fn main() {
                             });
                             blender::run(&root, src, export)
                         })
-                        .collect();
+                        .collect::<Result<_, _>>()
+                        .unwrap_or_else(|e| {
+                            eprintln!("lkc assets {sub}: {e}");
+                            exit(2)
+                        });
                     code = if results.iter().all(|r| r.ok) { 0 } else { 1 };
                     fmt(json, &results, || results.iter().map(blender::render).collect())
                 }

@@ -90,7 +90,8 @@ pub fn default_out(root: &Path, src: &Path, target: &str) -> PathBuf {
     root.join(dir).join(format!("{name}.{ext}"))
 }
 
-pub fn run(root: &Path, src: &Path, export: Option<(&str, PathBuf)>) -> BlendResult {
+/// Err: `.looka` is a symlink (or can't be created), so there is nowhere safe for Blender's result file.
+pub fn run(root: &Path, src: &Path, export: Option<(&str, PathBuf)>) -> Result<BlendResult, String> {
     let mut r = BlendResult {
         ok: false,
         source: crate::detect::rel(root, src),
@@ -104,16 +105,15 @@ pub fn run(root: &Path, src: &Path, export: Option<(&str, PathBuf)>) -> BlendRes
     };
     let Some(bin) = binary() else {
         r.issues.push("Blender not found: install it or set LOOKA_BLENDER".into());
-        return r;
+        return Ok(r);
     };
     // result file inside the project's .looka/, created exclusively so nobody can pre-plant it or a symlink
-    let dir = root.join(".looka");
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = crate::safe::looka_dir(root, "")?;
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let result = dir.join(format!("blend-{}-{nanos}.json", std::process::id()));
     if std::fs::OpenOptions::new().write(true).create_new(true).open(&result).is_err() {
         r.issues.push("could not create a private result file under .looka/".into());
-        return r;
+        return Ok(r);
     }
     let args = match &export {
         Some((t, out)) => serde_json::json!({"mode": "export", "target": t, "out": out, "result": result}),
@@ -144,7 +144,7 @@ pub fn run(root: &Path, src: &Path, export: Option<(&str, PathBuf)>) -> BlendRes
     let _ = std::fs::remove_file(&result);
     let Some(out) = json else {
         r.issues.push(format!("Blender did not finish (exit {:?}); see log_tail", ev.exit_code));
-        return r;
+        return Ok(r);
     };
     r.stats = out["stats"].clone();
     for m in r.stats["missing_textures"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -168,7 +168,7 @@ pub fn run(root: &Path, src: &Path, export: Option<(&str, PathBuf)>) -> BlendRes
         }
     }
     r.ok = ev.exit_code == Some(0) && r.issues.iter().all(|i| !i.starts_with("missing"));
-    r
+    Ok(r)
 }
 
 fn shell_quote(s: &str) -> String {

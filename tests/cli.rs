@@ -370,6 +370,30 @@ fn gate_blocks_a_changed_file_that_only_other_checks_ran_beside() {
 }
 
 #[test]
+fn gate_refuses_a_symlinked_looka_dir() {
+    // a .looka symlink committed in a repo would send the gate's state and evidence outside it
+    let dir = scratch("rs-app");
+    let outside = std::env::temp_dir().join(format!("looka-test-{}-symlink-target", std::process::id()));
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join(".looka")).unwrap();
+    let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    let lib = dir.join("src/lib.rs");
+    std::fs::write(&lib, std::fs::read_to_string(&lib).unwrap() + "\n// harmless\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_lkc")).args(["gate", "--hook", "git"]).current_dir(&dir).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    let leaked: Vec<_> = std::fs::read_dir(&outside).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(leaked.is_empty(), "written through the symlink: {leaked:?}");
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(err.contains(".looka is a symlink"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
 fn verify_changed_ignores_prose_when_narrowing() {
     let dir = scratch("py-app");
     let root = dir.to_str().unwrap();

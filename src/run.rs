@@ -284,7 +284,10 @@ fn narrowed_lint(c: &Component, cmd: &Cmd, files: &[String]) -> Option<Option<Cm
 
 /// `changed`: lint only the changed files and run only the tests that depend on them, where the tools allow it,
 /// then attribute any failure to the changes or to HEAD.
-pub fn verify(root: &Path, map: &ProjectMap, kinds: &[String], component: Option<&str>, changed: Option<&Changed>, timeout: Duration) -> Report {
+/// Err: the evidence can't be written inside the repo (a `.looka` symlink, a failed write), so nothing counts as verified.
+pub fn verify(root: &Path, map: &ProjectMap, kinds: &[String], component: Option<&str>, changed: Option<&Changed>, timeout: Duration) -> Result<Report, String> {
+    // refuse before running anything rather than after a ten-minute test run
+    crate::safe::looka_dir(root, "evidence")?;
     let (mut jobs, mut skipped) = (vec![], vec![]);
     for c in map.components.iter().filter(|c| component.is_none_or(|f| c.dir == f.trim_end_matches('/'))) {
         for k in kinds {
@@ -351,8 +354,8 @@ pub fn verify(root: &Path, map: &ProjectMap, kinds: &[String], component: Option
         skipped,
         saved_to: None,
     };
-    r.saved_to = save(root, &r).ok();
-    r
+    r.saved_to = Some(save(root, &r).map_err(|e| format!("could not save the evidence: {e}"))?);
+    Ok(r)
 }
 
 /// Re-run failed commands (typecheck, lint, tests) on a pristine clone of HEAD (or of the merge-base with `--base`)
@@ -476,7 +479,7 @@ impl BaseKey {
             .collect();
         // the looka binary is part of the key: a newer parser must not reuse diagnostics an older one produced
         let exe = std::env::current_exe().and_then(fs::metadata).and_then(|m| m.modified()).ok();
-        Ok(BaseKey { cache: root.join(".looka/baseline"), head, locks, exe })
+        Ok(BaseKey { cache: crate::safe::looka_dir(root, "baseline")?, head, locks, exe })
     }
     fn path(&self, component: &str, command: &str) -> PathBuf {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -513,7 +516,6 @@ fn run_baselines(root: &Path, map: &ProjectMap, bk: &BaseKey, jobs: &[(String, S
             }
         }
     }
-    let _ = fs::create_dir_all(&bk.cache);
     let base_jobs: Vec<_> = jobs
         .iter()
         .filter_map(|(dir, command)| {
@@ -537,8 +539,7 @@ fn run_baselines(root: &Path, map: &ProjectMap, bk: &BaseKey, jobs: &[(String, S
 /// Pre-computes the HEAD baseline of each component's typecheck (always run in full, so its command doesn't
 /// depend on the diff) while the agent works: the Stop-hook check then finds it cached instead of cloning HEAD.
 pub fn warm(root: &Path, map: &ProjectMap, timeout: Duration) -> Result<(), String> {
-    let marker = root.join(".looka/warming");
-    let _ = fs::create_dir_all(root.join(".looka"));
+    let marker = crate::safe::looka_dir(root, "")?.join("warming");
     let _ = fs::write(&marker, std::process::id().to_string());
     let r = warm_inner(root, map, timeout);
     let _ = fs::remove_file(&marker);
@@ -579,8 +580,7 @@ struct Baseline {
 }
 
 fn save(root: &Path, r: &Report) -> std::io::Result<String> {
-    let dir = root.join(".looka/evidence");
-    fs::create_dir_all(&dir)?;
+    let dir = crate::safe::looka_dir(root, "evidence").map_err(std::io::Error::other)?;
     let gi = root.join(".looka/.gitignore");
     if !gi.exists() {
         fs::write(gi, "*\n")?;

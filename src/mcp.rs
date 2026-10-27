@@ -106,8 +106,7 @@ fn call(default_root: &Path, p: &Value) -> Value {
                 Ok(c) => c.flatten(),
                 Err(e) => return error(e),
             };
-            let r = run::verify(&root, &map, &kinds, a["component"].as_str(), changed.as_ref(), timeout);
-            Ok(ci_lines(&ci) + &fmt(json, &r, || run::render(&r)))
+            run::verify(&root, &map, &kinds, a["component"].as_str(), changed.as_ref(), timeout).map(|r| ci_lines(&ci) + &fmt(json, &r, || run::render(&r)))
         }
         "looka_probe" => {
             let timeout = Duration::from_secs(a["timeout_secs"].as_u64().unwrap_or(600).min(1800));
@@ -117,8 +116,7 @@ fn call(default_root: &Path, p: &Value) -> Value {
                 Ok(c) => c.flatten(),
                 Err(e) => return error(e),
             };
-            let p = probe::probe(&root, &map, a["component"].as_str(), pages, timeout);
-            Ok(ci_lines(&ci) + &fmt(json, &p, || probe::render(&p)))
+            probe::probe(&root, &map, a["component"].as_str(), pages, timeout).map(|p| ci_lines(&ci) + &fmt(json, &p, || probe::render(&p)))
         }
         "looka_assets" => {
             let map = detect::detect(&root);
@@ -129,8 +127,7 @@ fn call(default_root: &Path, p: &Value) -> Value {
                             let out = a["out"].as_str().map(|o| root.join(o)).unwrap_or_else(|| blender::default_out(&root, &src, t));
                             (t, out)
                         });
-                        let r = blender::run(&root, &src, export);
-                        Ok(fmt(json, &r, || blender::render(&r)))
+                        blender::run(&root, &src, export).map(|r| fmt(json, &r, || blender::render(&r)))
                     }
                     None => Err(format!("{b}: not found inside the project")),
                 },
