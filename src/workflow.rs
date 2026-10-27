@@ -132,9 +132,10 @@ pub fn pr_ctx(sha: &str, repository: &str, head_ref: &str, base_ref: &str, login
         let repo = json!({"full_name": repository, "name": name, "owner": {"login": owner}});
         github.insert("repository".into(), repository.into());
         github.insert("repository_owner".into(), owner.into());
-        event["repository"] = repo.clone(); // before `default_branch` goes in
+        event["repository"] = repo.clone();
         pr["base"]["repo"] = repo.clone();
-        pr["head"]["repo"] = json!({"fork": false, "full_name": repository, "name": name, "owner": {"login": owner}});
+        pr["head"]["repo"] = repo;
+        pr["head"]["repo"]["fork"] = false.into();
     }
     if !head_ref.is_empty() {
         github.insert("head_ref".into(), head_ref.into());
@@ -328,10 +329,11 @@ fn env_of(raw: &Value, cx: &Ctx, warn: &mut Vec<String>) -> Result<Ctx, String> 
     for (k, v) in raw.as_object().into_iter().flatten() {
         let mut why = vec![];
         out.env.insert(k.clone(), Value::String(ex(expr::interpolate_known(&expr::text(v), cx, warn, &mut why))?));
-        match why.is_empty() {
-            true => out.unknown_env.remove(k),
-            false => out.unknown_env.insert(k.clone(), why),
-        };
+        if why.is_empty() {
+            out.unknown_env.remove(k);
+        } else {
+            out.unknown_env.insert(k.clone(), why);
+        }
     }
     Ok(out)
 }
