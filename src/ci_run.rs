@@ -96,12 +96,50 @@ pub fn docker(args: &[&str]) -> Result<String, String> {
     output(Command::new("docker").args(args))
 }
 
-/// `c` with `input` on its stdin; only for commands that read all of it before writing much.
-fn feed(c: &mut Command, input: &[u8]) -> Result<String, String> {
+/// `c` with `input` on its stdin, until `deadline`: its stdout, or `Err("timeout")` with `c` killed once the deadline
+/// passes. Only for commands that read all of `input` before writing much.
+fn feed(c: &mut Command, input: &[u8], deadline: Instant) -> Result<String, String> {
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", c.get_program().to_string_lossy()))?;
     let _ = child.stdin.take().map(|mut i| i.write_all(input)); // dropped here: EOF
-    let o = child.wait_with_output().map_err(|e| e.to_string())?;
-    if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(why(&o.stderr)) }
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    // ponytail: polls every 50 ms, which a command this runs (shasum, docker pull/build/cp) never notices
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(s) => break s,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("timeout".into());
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    if status.success() { Ok(String::from_utf8_lossy(&out).into_owned()) } else { Err(why(&err)) }
+}
+
+/// Everything `pipe` gives, read on a thread of its own, so a full pipe never blocks the command writing to it.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut b = vec![];
+        let _ = pipe.map(|mut p| p.read_to_end(&mut b));
+        b
+    })
+}
+
+/// What failed in `what`, the timeout said as such: `timeout: image`, `image: <docker's error>`.
+fn failed_in(what: &str) -> impl Fn(String) -> String + '_ {
+    move |e| if e == "timeout" { format!("timeout: {what}") } else { format!("{what}: {e}") }
+}
+
+/// `img`, pulled unless it is already here: a leg starts from the image this host has, with no network wait. Until
+/// `deadline`.
+// ponytail: a tag that moved upstream (node:22 on a new patch) stays at the local one; `docker pull` it to refresh
+fn pulled(img: &str, deadline: Instant) -> Result<(), String> {
+    if docker(&["image", "inspect", "--format", "{{.Id}}", img]).is_ok() {
+        return Ok(());
+    }
+    feed(Command::new("docker").args(["pull", "-q", img]), b"", deadline).map(drop)
 }
 
 fn now_secs() -> u64 {
@@ -223,18 +261,18 @@ fn tag_part(s: &str) -> String {
     if t.is_empty() { "x".into() } else { t.into() }
 }
 
-/// The leg's image, pulled; or its `.looka/ci/<job>.Dockerfile` at the commit, built without a context and tagged
-/// `lkc-ci/<repo>/<job>:<sha256 of the file, 12 chars>`.
-fn image(leg: &Leg, top: &Path, sha: &str) -> Result<String, String> {
+/// The leg's image (`pulled`); or its `.looka/ci/<job>.Dockerfile` at the commit, built without a context and tagged
+/// `lkc-ci/<repo>/<job>:<sha256 of the file, 12 chars>`. Until `deadline`: killing `docker build` cancels it.
+fn image(leg: &Leg, top: &Path, sha: &str, deadline: Instant) -> Result<String, String> {
     let Some(df) = &leg.dockerfile else {
         let img = leg.image.as_deref().ok_or("needs-image")?;
-        return docker(&["pull", "-q", img]).map(|_| img.to_string());
+        return pulled(img, deadline).map(|_| img.to_string());
     };
     let text = workflow::git(top, &["show", &format!("{sha}:{df}")])?;
-    let hash = feed(Command::new("shasum").args(["-a", "256"]), &text)?;
+    let hash = feed(Command::new("shasum").args(["-a", "256"]), &text, deadline)?;
     let repo = top.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tag = format!("lkc-ci/{}/{}:{}", tag_part(&repo), tag_part(&leg.job), hash.get(..12).ok_or("shasum: no digest")?);
-    feed(Command::new("docker").args(["build", "-q", "-t", &tag, "-"]), &text)?;
+    feed(Command::new("docker").args(["build", "-q", "-t", &tag, "-"]), &text, deadline)?;
     Ok(tag)
 }
 
@@ -357,11 +395,13 @@ fn healthy(id: &str) -> Result<(), String> {
 }
 
 /// Each service joins the job container's network namespace, so `localhost:<port>` reaches it as on a runner;
-/// then every one with a health check is waited for.
-fn services(leg: &Leg, c: &str, labels: &[String], tmp: &Path) -> Result<(), String> {
+/// then every one with a health check is waited for. Its image is `pulled` until `deadline`.
+fn services(leg: &Leg, c: &str, labels: &[String], tmp: &Path, deadline: Instant) -> Result<(), String> {
     let net = format!("container:{c}");
     let mut started = vec![];
     for s in &leg.services {
+        let what = format!("service {}", s.name);
+        pulled(&s.image, deadline).map_err(failed_in(&what))?;
         let env: BTreeMap<String, String> = s.env.iter().map(|(k, v)| (k.clone(), expr::text(v))).collect();
         let f = EnvFile::new(tmp, &env)?;
         let mut cmd = Command::new("docker");
@@ -369,7 +409,7 @@ fn services(leg: &Leg, c: &str, labels: &[String], tmp: &Path) -> Result<(), Str
         if let Some(h) = &s.health {
             cmd.args(["--health-cmd", h, "--health-interval", "1s"]); // the planner keeps the command only
         }
-        let id = output(cmd.arg(&s.image)).map_err(|e| format!("service {}: {e}", s.name))?;
+        let id = output(cmd.arg(&s.image)).map_err(failed_in(&what))?;
         started.push((s, id.trim().to_string()));
     }
     for (s, id) in started.iter().filter(|(s, _)| s.health.is_some()) {
@@ -378,9 +418,12 @@ fn services(leg: &Leg, c: &str, labels: &[String], tmp: &Path) -> Result<(), Str
     Ok(())
 }
 
-/// The job container (idle, the caches mounted), the commit in `/work`, then the services.
-fn setup(top: &Path, sha: &str, leg: &Leg, out: &mut LegResult, c: &str, labels: &[String], tmp: &Path) -> Result<(), String> {
-    let img = image(leg, top, sha).map_err(|e| format!("image: {e}"))?;
+/// The job container (idle, the caches mounted), the commit in `/work`, then the services. Images are pulled or built
+/// until `deadline`, the leg's: past it the leg is not run, `timeout: image`.
+// ponytail: streaming the workspace and the 60 s health wait are not bounded by it; both end on their own
+fn setup(top: &Path, sha: &str, leg: &Leg, out: &mut LegResult, at: &Container, labels: &[String]) -> Result<(), String> {
+    let Container { c, tmp, deadline } = *at;
+    let img = image(leg, top, sha, deadline).map_err(failed_in("image"))?;
     out.image = Some(img.clone());
     let mut run = Command::new("docker");
     run.args(["run", "-d", "--name", c, "-w", "/work"]).args(labels);
@@ -390,14 +433,16 @@ fn setup(top: &Path, sha: &str, leg: &Leg, out: &mut LegResult, c: &str, labels:
     output(run.args([img.as_str(), "sleep", "infinity"]))?;
     docker(&["exec", c, "mkdir", "-p", "/tmp/gh", "/tmp/runner"])?;
     workspace(top, sha, c, &std::env::temp_dir().join(format!("{c}.work")))?;
-    services(leg, c, labels, tmp)
+    services(leg, c, labels, tmp, deadline)
 }
 
 /// One `run:` step. The script goes to `/tmp/gh/step<n>` and the shell's command line is GitHub's, `{0}` being that
 /// file, so neither the script nor its env shows up in `ps`. (exit code, stdout and stderr together, timed out)
 fn exec(c: &str, n: usize, script: &str, shell: &str, wd: &str, env: &EnvFile, deadline: Instant) -> Result<(Option<i32>, Vec<u8>, bool), String> {
     let file = format!("/tmp/gh/step{n}");
-    feed(Command::new("docker").args(["exec", "-i", c, "cp", "/dev/stdin", &file]), script.as_bytes())?;
+    if let Err(e) = feed(Command::new("docker").args(["exec", "-i", c, "cp", "/dev/stdin", &file]), script.as_bytes(), deadline) {
+        return if e == "timeout" { Ok((None, vec![], true)) } else { Err(e) }; // the leg's time ran out before the step
+    }
     let (mut r, w) = std::io::pipe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new("docker");
     env.pass(cmd.args(["exec", "-w", wd]));
@@ -462,10 +507,11 @@ pub fn run_docker(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, s
     let c = format!("lkc-ci-{run_id}-{key}");
     let tmp = std::env::temp_dir().join(format!("{c}.env"));
     let _cleanup = Cleanup([format!("label=lkc.ci={run_id}"), format!("label=lkc.ci.leg={key}")]);
+    let at = Container { c: &c, tmp: &tmp, deadline };
     let labels: Vec<String> = [format!("lkc.ci={run_id}"), format!("lkc.ci.leg={key}"), format!("lkc.ci.started={}", now_secs()), format!("lkc.ci.pid={}", std::process::id())].into_iter().flat_map(|l| ["--label".to_string(), l]).collect();
     let ready = commit(root, rev).and_then(|(top, sha)| {
         let logs = safe::looka_dir(root, &format!("ci/{}/{key}", &sha[..12]))?; // before any container: a refusal costs nothing
-        setup(&top, &sha, leg, &mut out, &c, &labels, &tmp).map(|_| (sha, logs))
+        setup(&top, &sha, leg, &mut out, &at, &labels).map(|_| (sha, logs))
     });
     let (sha, logs) = match ready {
         Ok(x) => x,
@@ -475,7 +521,7 @@ pub fn run_docker(root: &Path, rev: &str, run_id: &str, idx: usize, leg: &Leg, s
             return out;
         }
     };
-    ci_steps::run(&Container { c: &c, tmp: &tmp, deadline }, leg, &mut out, &sha, &logs, &key, &masks);
+    ci_steps::run(&at, leg, &mut out, &sha, &logs, &key, &masks);
     out
 }
 
@@ -502,6 +548,16 @@ mod tests {
         assert_eq!(orphan(&row("r1", cut, &dead), "r9", cut), None, "not over an hour old");
         assert_eq!(orphan(&row("r1", 1, ""), "r1", cut), None, "the current run's own");
         assert_eq!(orphan("c1\tr1", "r9", cut), None, "a row it can't read");
+    }
+
+    /// A command `feed` runs ends at the deadline, killed: how pulling and building an image count against the leg's.
+    #[test]
+    fn feed_kills_a_command_past_its_deadline() {
+        let t = Instant::now();
+        assert_eq!(feed(Command::new("sleep").arg("5"), b"", t + Duration::from_millis(200)), Err("timeout".to_string()));
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        assert_eq!(feed(&mut Command::new("cat"), b"in", t + Duration::from_secs(10)).as_deref(), Ok("in"));
+        assert_eq!(feed(Command::new("sh").args(["-c", "echo no >&2; exit 1"]), b"", t + Duration::from_secs(10)), Err("no".to_string()));
     }
 
     #[test]

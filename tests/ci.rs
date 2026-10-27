@@ -158,6 +158,50 @@ fn missing_image_is_not_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An image already here is used as it is, not pulled again: a tag only this host has still runs.
+#[test]
+fn an_image_already_here_is_not_pulled() {
+    if !docker_up() {
+        return;
+    }
+    let tag = format!("lkc-ci-test/local:{}", std::process::id());
+    docker(&["tag", "buildpack-deps:bookworm", &tag]);
+    let dir = repo("local-image");
+    let mut leg = leg_of(&dir);
+    leg.services.clear();
+    leg.image = Some(tag.clone());
+    leg.steps = vec![run("hi", &["echo hi"], &[])];
+    let r = ci_run::run_docker(&dir, "HEAD", &run_id("local-image"), 0, &leg, &Map::new());
+    docker(&["rmi", &tag]);
+    assert_eq!((r.at.as_str(), statuses(&r)), ("docker", vec!["passed"]), "{r:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Building the leg's image counts against its deadline: past it, the leg is not run, and the build doesn't go on.
+#[test]
+fn an_image_build_past_the_deadline_is_not_run() {
+    if !docker_up() {
+        return;
+    }
+    let dir = repo("build-timeout");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    std::fs::create_dir_all(dir.join(".looka/ci")).unwrap();
+    std::fs::write(dir.join(".looka/ci/test.Dockerfile"), format!("FROM buildpack-deps:bookworm\nRUN sleep 30 # {nanos}\n")).unwrap();
+    git(&dir, &["add", ".looka/ci/test.Dockerfile"]);
+    git(&dir, &["commit", "-q", "-m", "image"]);
+    let mut leg = leg_of(&dir);
+    leg.services.clear();
+    leg.timeout_min = 0;
+    leg.steps = vec![run("hi", &["echo hi"], &[])];
+    let id = run_id("build-timeout");
+    let t = std::time::Instant::now();
+    let r = ci_run::run_docker(&dir, "HEAD", &id, 0, &leg, &Map::new());
+    assert_eq!((r.at.as_str(), r.reason.as_deref(), statuses(&r)), ("not-run", Some("timeout: image"), vec!["not-run"]), "{r:?}");
+    assert!(t.elapsed().as_secs() < 20, "the build was cut short: {:?}", t.elapsed());
+    assert_eq!(left_over(&id), "");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn parallel_runs_do_not_collide() {
     if !docker_up() {
