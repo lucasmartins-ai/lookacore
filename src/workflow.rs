@@ -35,8 +35,8 @@ pub struct Step {
     pub continue_on_error: bool,
     /// `secret X was empty` for each `secrets.X` the leg's secrets lack, and `var X was empty` for each `vars.X` its vars
     /// lack, in what this step runs (its `if:`, script, `working-directory`, or its env, which includes the workflow's
-    /// and job's, and the job's `if:`); the empty substitution is kept. A step that runs nothing has only the vars its own
-    /// `if:` and `with:` read.
+    /// and job's, and the job's `if:`); the empty substitution is kept. A step that runs nothing has only the secrets and
+    /// vars its own `if:` and `with:` read.
     pub warnings: Vec<String>,
     /// The toolchain a setup action pins, `(tool, version)`: node, python, go or rust, the version `None` when it is
     /// given in a way lkc can't read; any other `actions/setup-*` (java, dotnet, …) as its name, the version `None`. A
@@ -485,10 +485,10 @@ fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<Str
     let continue_on_error = s["continue-on-error"].as_str().is_some_and(|c| shown(c) == "true");
     let (mut own, mut setup) = (vec![], None);
     let kind = step_kind(s, sc, &cx, tools, &mut own, &mut setup).unwrap_or_else(StepKind::Skip);
-    // a step that runs nothing uses no env or secret, but keeps the vars that made it what it is (its `if:`, `with:`)
+    // a step that runs nothing uses no env, but keeps the secrets and vars that made it what it is (its `if:`, `with:`)
     let runs = matches!(kind, StepKind::Run { .. });
     let mut warnings = if runs { sc.warn.to_vec() } else { vec![] };
-    for w in own.into_iter().filter(|w| runs || w.starts_with("var ")) {
+    for w in own {
         if !warnings.contains(&w) {
             warnings.push(w);
         }
@@ -852,6 +852,13 @@ mod tests {
         let l = plan_of("name: CI\non: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      TOK: ${{ secrets.JOBTOK }}\n    steps:\n      - run: a\n      - uses: foo/bar@v1\n      - run: b\n");
         let w: Vec<_> = l[0].steps.iter().map(|s| s.warnings.clone()).collect();
         assert_eq!(w, [vec!["secret JOBTOK was empty"], vec![], vec!["secret JOBTOK was empty"]], "job env reaches every run step");
+    }
+
+    /// A step an empty secret turns off is a no-op that says why, as one an empty var turns off does.
+    #[test]
+    fn a_no_op_step_keeps_the_secret_that_turned_it_off() {
+        let l = plan_of("on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - name: deploy\n        if: secrets.DEPLOY_KEY != ''\n        run: ./deploy\n");
+        assert_eq!((&l[0].steps[0].kind, &l[0].steps[0].warnings), (&StepKind::Noop, &vec!["secret DEPLOY_KEY was empty".to_string()]));
     }
 
     #[test]
