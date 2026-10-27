@@ -15,11 +15,14 @@ pub struct Ctx {
     pub vars: Map<String, Value>,
     /// why an `env` value rests on what lkc doesn't know (`secret X missing`, ...): an `if:` that reads it is unknown too
     pub unknown_env: BTreeMap<String, Vec<String>>,
-    /// an `env` key this ctx lacks may still be set by `$GITHUB_ENV` (a step before ran): reading one is unknown
-    pub env_open: bool,
+    /// why an `env` key this ctx lacks may still be set on GitHub (a step before it may have set it through
+    /// `$GITHUB_ENV`), each a note where `{key}` stands for the path read: reading one is unknown. None: it is null.
+    pub env_open: Vec<String>,
     /// the `steps` context: `None` when it isn't known yet (planning), else each step so far by id; a null one is a step
     /// lkc stood in for or couldn't run, whose outputs and outcome it doesn't know (reading them is unsupported)
     pub steps: Option<Map<String, Value>>,
+    /// why a step's outputs, outcome and conclusion rest on what lkc doesn't know: it ran on such a value
+    pub unknown_steps: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -267,14 +270,20 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
         // `vars` goes with `secrets`, as the spec has it
         return if known.is_none() && missing.is_none() { Ok((Value::Object(map.clone()), false)) } else { Err(p.to_string()) };
     };
-    if known.is_some_and(|k| !k.iter().any(|n| n.eq_ignore_ascii_case(first))) || (head == "steps" && get_ci(map, first).is_some_and(Value::is_null)) {
-        return Err(p.to_string());
-    }
     let note = |to: &mut Vec<String>, w: String| {
         if !to.contains(&w) {
             to.push(w);
         }
     };
+    if head == "steps" {
+        if let Some((_, why)) = ctx.unknown_steps.iter().find(|(k, _)| k.eq_ignore_ascii_case(first)) {
+            why.iter().for_each(|w| note(unknown, w.clone()));
+            return Ok((Value::Null, true));
+        }
+    }
+    if known.is_some_and(|k| !k.iter().any(|n| n.eq_ignore_ascii_case(first))) || (head == "steps" && get_ci(map, first).is_some_and(Value::is_null)) {
+        return Err(p.to_string());
+    }
     let mut cur = get_ci(map, first);
     if let (Some(what), None) = (missing, cur) {
         note(warn, format!("{what} {first} was empty"));
@@ -291,8 +300,8 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
     let lacks = match head.as_str() {
         "github" if first.eq_ignore_ascii_case("event") => v.is_null() && key.is_some_and(|k| EVENT_KEYS.iter().any(|e| e.eq_ignore_ascii_case(k))),
         "github" => v.is_null(),
-        "env" if v.is_null() && ctx.env_open && get_ci(map, first).is_none() => {
-            note(unknown, format!("{p} may come from $GITHUB_ENV"));
+        "env" if v.is_null() && !ctx.env_open.is_empty() && get_ci(map, first).is_none() => {
+            ctx.env_open.iter().for_each(|o| note(unknown, o.replace("{key}", p)));
             return Ok((v, true));
         }
         "env" => {

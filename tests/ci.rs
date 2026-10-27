@@ -73,7 +73,7 @@ fn run_id(name: &str) -> String {
 
 fn run(name: &str, steps: &[&str], env: &[(&str, &str)]) -> Step {
     let env = env.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-    Step { name: name.into(), id: None, env_keys: vec![], line: 1, kind: StepKind::Run { script: steps.join("\n"), shell: "bash -e {0}".into(), wd: None, env }, continue_on_error: false, warnings: vec![], setup: None }
+    Step { name: name.into(), id: None, env_keys: vec![], line: 1, kind: StepKind::Run { script: steps.join("\n"), shell: "bash -e {0}".into(), wd: None, env }, continue_on_error: false, warnings: vec![], taint: vec![], setup: None }
 }
 
 fn statuses(r: &ci_run::LegResult) -> Vec<&str> {
@@ -971,6 +971,33 @@ fn a_job_continue_on_error_stops_at_the_first_failure() {
     assert_eq!((&s[0]["status"], &s[0]["exitCode"], &s[0]["continueOnError"], &s[1]["status"], &s[1]["reason"]), (&json!("failed"), &json!(3), &json!(true), &json!("not-run"), &json!("after a failed step")), "{v}");
     assert!(!home.join("ran").exists(), "a step after the failure ran on this host");
     assert_eq!(code, 0, "{v}");
+    done(&dir, &home);
+}
+
+/// `(status, reason)` of step `i` in every leg.
+fn step_at(v: &Value, i: usize) -> Vec<(Value, Value)> {
+    v["legs"].as_array().unwrap().iter().map(|l| (l["steps"][i]["status"].clone(), l["steps"][i]["reason"].clone())).collect()
+}
+
+/// GitHub's "is the secret there?" patterns, through `$GITHUB_OUTPUT`, `$GITHUB_ENV` and a continue-on-error step's
+/// outcome: a step that ran with a missing secret hands on nothing known. Missing, each gate is skipped as unknown (2),
+/// never a silent pass; set, each gate runs its `exit 1` (1); set empty, as GitHub has it then, none does (0).
+#[test]
+fn a_missing_secret_taints_what_its_step_hands_on() {
+    if !native_only() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  viaoutput:\n    runs-on: macos-latest\n    steps:\n      - id: check\n        run: |\n          if [ -n \"${{ secrets.DEPLOY_TOKEN }}\" ]; then echo available=true >> \"$GITHUB_OUTPUT\"; else echo available=false >> \"$GITHUB_OUTPUT\"; fi\n      - name: deploy preview\n        if: steps.check.outputs.available == 'true'\n        run: exit 1\n  viaenv:\n    runs-on: macos-latest\n    env:\n      TOKEN: ${{ secrets.DEPLOY_TOKEN }}\n    steps:\n      - run: '[ -n \"$TOKEN\" ] && echo HAS_TOKEN=true >> \"$GITHUB_ENV\" || true'\n      - name: deploy preview\n        if: env.HAS_TOKEN == 'true'\n        run: exit 1\n  viaoutcome:\n    runs-on: macos-latest\n    steps:\n      - id: login\n        continue-on-error: true\n        env:\n          TOKEN: ${{ secrets.DEPLOY_TOKEN }}\n        run: test -n \"$TOKEN\"\n      - name: publish preview\n        if: steps.login.outcome == 'success'\n        run: exit 1\n";
+    let (dir, home) = wf_repo("taint", wf);
+    let status = |v: &Value| step_at(v, 1).into_iter().map(|s| s.0).collect::<Vec<_>>();
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    assert_eq!((code, step_at(&v, 1)), (2, vec![(json!("skipped"), json!("if: unknown locally (secret DEPLOY_TOKEN missing)")); 3]), "{v}");
+    secrets_file(&home, "taint", "DEPLOY_TOKEN=tok-123\n", 0o600);
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    assert_eq!((code, status(&v)), (1, vec![json!("failed"); 3]), "{v}");
+    secrets_file(&home, "taint", "DEPLOY_TOKEN=\n", 0o600);
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    assert_eq!((code, status(&v)), (0, vec![json!("passed"); 3]), "{v}");
     done(&dir, &home);
 }
 

@@ -2,12 +2,13 @@
 //! Each `run:` step gets GitHub's env, `$GITHUB_ENV` and `$GITHUB_PATH` carry over to the steps after it, and its
 //! output, every secret masked, goes to `.looka/ci/<sha12>/<leg key>/<n>.log`. A step whose `if:` or text reads `env`
 //! or `steps` after one that ran is planned when reached, against `$GITHUB_ENV` and the `steps` context so far
-//! (`$GITHUB_OUTPUT`, outcome, conclusion); a step lkc stood in for or couldn't plan is unknown in that context.
+//! (`$GITHUB_OUTPUT`, outcome, conclusion); a step lkc stood in for or couldn't plan is unknown in that context, and so
+//! is all a step that ran on what lkc doesn't know hands on (`workflow::SoFar`).
 
 use crate::ci_run::{mask, LegResult, StepResult};
 use crate::expr;
 use crate::safe;
-use crate::workflow::{self, Leg, StepKind};
+use crate::workflow::{self, Leg, SoFar, StepKind};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -61,26 +62,26 @@ fn file_cmds(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-/// What steps hand to the ones after them: `$GITHUB_ENV` values and `$GITHUB_PATH` entries.
+/// What steps hand to the ones after them besides `SoFar`: `$GITHUB_PATH` entries.
 #[derive(Default)]
 struct Carried {
-    env: BTreeMap<String, String>,
     path: Vec<String>,
     base_path: String, // the host's PATH, read once the first entry arrives
 }
 
 impl Carried {
-    /// A step's env, as GitHub's runner orders it: its defaults, the workflow's and job's `env:`, then `$GITHUB_ENV`, then
-    /// the step's own `env:` (`own_keys`), which nothing carried overrides. `env` is the planned one, all three levels
-    /// merged. `$GITHUB_PATH` entries go in front of PATH, the latest first.
-    fn env_for(&self, host: &dyn Host, leg: &Leg, sha: &str, n: usize, env: &Map<String, Value>, own_keys: &[String]) -> BTreeMap<String, String> {
+    /// A step's env, as GitHub's runner orders it: its defaults, the workflow's and job's `env:`, then `$GITHUB_ENV`
+    /// (`carried`), then the step's own `env:` (`own_keys`), which nothing carried overrides. `env` is the planned one,
+    /// all three levels merged. `$GITHUB_PATH` entries go in front of PATH, the latest first.
+    #[allow(clippy::too_many_arguments)]
+    fn env_for(&self, host: &dyn Host, leg: &Leg, sha: &str, n: usize, carried: &BTreeMap<String, String>, env: &Map<String, Value>, own_keys: &[String]) -> BTreeMap<String, String> {
         let [ws, os, arch, gh, temp] = host.runner();
         let github = |k: &str| leg.github.get(k).map(expr::text).unwrap_or_default();
         let (repo, head, base) = (github("repository"), github("head_ref"), github("base_ref"));
         let defaults = [("CI", "true"), ("GITHUB_ACTIONS", "true"), ("GITHUB_WORKSPACE", ws), ("GITHUB_SHA", sha), ("GITHUB_REF", "refs/pull/0/merge"), ("GITHUB_EVENT_NAME", "pull_request"), ("GITHUB_REPOSITORY", &repo), ("GITHUB_HEAD_REF", &head), ("GITHUB_BASE_REF", &base), ("RUNNER_OS", os), ("RUNNER_ARCH", arch), ("RUNNER_TEMP", temp)];
         let mut e: BTreeMap<String, String> = defaults.map(|(k, v)| (k.to_string(), v.to_string())).into();
         e.extend(env.iter().map(|(k, v)| (k.clone(), expr::text(v))));
-        e.extend(self.env.iter().filter(|(k, _)| !own_keys.contains(k)).map(|(k, v)| (k.clone(), v.clone())));
+        e.extend(carried.iter().filter(|(k, _)| !own_keys.contains(k)).map(|(k, v)| (k.clone(), v.clone())));
         if !self.path.is_empty() {
             e.insert("PATH".into(), self.path.iter().rev().chain([&self.base_path]).cloned().collect::<Vec<_>>().join(":"));
         }
@@ -91,9 +92,9 @@ impl Carried {
         e
     }
 
-    /// Reads step `n`'s `$GITHUB_*` files back, and returns its outputs (`$GITHUB_OUTPUT`), for `steps.<id>.outputs`. A
-    /// malformed file fails the step, as on GitHub.
-    fn fold(&mut self, host: &dyn Host, n: usize) -> Result<Map<String, Value>, String> {
+    /// Reads step `n`'s `$GITHUB_*` files back into `carried` and the PATH entries, and returns its outputs
+    /// (`$GITHUB_OUTPUT`), for `steps.<id>.outputs`. A malformed file fails the step, as on GitHub.
+    fn fold(&mut self, host: &dyn Host, n: usize, carried: &mut BTreeMap<String, String>) -> Result<Map<String, Value>, String> {
         let gh = host.runner()[3];
         let cat = |f: &str| host.read(&format!("{gh}/{f}{n}"));
         let env = file_cmds(&cat("env")).map_err(|e| format!("GITHUB_ENV: {e}"))?;
@@ -102,7 +103,7 @@ impl Carried {
         if !path.is_empty() && self.base_path.is_empty() {
             self.base_path = host.base_path().map_err(|e| format!("GITHUB_PATH: {e}"))?.trim().to_string();
         }
-        self.env.extend(env);
+        carried.extend(env);
         self.path.extend(path);
         Ok(outputs.into_iter().map(|(k, v)| (k, Value::String(v))).collect())
     }
@@ -116,40 +117,36 @@ pub fn after_failure(before: &[StepResult]) -> bool {
 
 /// Runs the leg's steps on `host` into `out` (`ci_run::planned`'s, the same steps in order). A failed step stops the
 /// leg unless it continues on error, and the leg's deadline stops it too; a step not run past the stop says so when
-/// GitHub would not run it either (`after_failure`). A `Late` step is planned when reached, from what `$GITHUB_ENV`
-/// carried and the `steps` context so far. Logs go in `logs`, which is `.looka/ci/<sha12>/<key>` under the root.
+/// GitHub would not run it either (`after_failure`). A `Late` step is planned when reached, from what the steps before
+/// it handed on (`SoFar`). Logs go in `logs`, which is `.looka/ci/<sha12>/<key>` under the root.
 pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Path, key: &str, masks: &[String]) {
-    let (mut carried, mut stopped) = (Carried::default(), false);
-    let mut so_far = Map::new(); // the `steps` context: each step with an `id:` reached so far
-    for (i, (step, r)) in leg.steps.iter().zip(out.steps.iter_mut()).enumerate() {
-        let reached;
-        let kind = match &step.kind {
-            StepKind::Late(late) if !stopped => {
-                let (mut k, warnings) = workflow::plan_late(late, &carried.env, &so_far);
-                workflow::in_workspace(&mut k, host.runner()[0]);
-                if let StepKind::Skip(why) = &k {
-                    (r.status, r.reason) = ("skipped".into(), Some(mask(why, masks)));
-                }
-                r.warnings = warnings;
-                reached = k;
-                &reached
+    let (mut carried, mut so_far, mut stopped) = (Carried::default(), SoFar::default(), false);
+    for (i, (planned, r)) in leg.steps.iter().zip(out.steps.iter_mut()).enumerate() {
+        if stopped {
+            continue;
+        }
+        let mut step = workflow::plan_late(planned, &so_far);
+        if matches!(planned.kind, StepKind::Late(_)) {
+            workflow::in_workspace(&mut step.kind, host.runner()[0]);
+            if let StepKind::Skip(why) = &step.kind {
+                (r.status, r.reason) = ("skipped".into(), Some(mask(why, masks)));
             }
-            k => k,
-        };
-        let (StepKind::Run { script, shell, wd, env }, false) = (kind, stopped) else {
-            if *kind == StepKind::Noop && !stopped {
+            r.warnings = step.warnings.clone();
+        }
+        let StepKind::Run { script, shell, wd, env } = &step.kind else {
+            if step.kind == StepKind::Noop {
                 r.status = "passed".into();
             }
             // only a late step's no-op is an `if:` lkc knows false; any other stands in for an action, or wasn't planned
-            let known = matches!((&step.kind, kind), (StepKind::Late(_), StepKind::Noop));
-            if let (Some(id), false) = (&step.id, stopped) {
-                so_far.insert(id.clone(), if known { json!({"outputs": {}, "outcome": "skipped", "conclusion": "skipped"}) } else { Value::Null });
+            let known = matches!((&planned.kind, &step.kind), (StepKind::Late(_), StepKind::Noop));
+            if let Some(id) = &step.id {
+                so_far.steps.insert(id.clone(), if known { json!({"outputs": {}, "outcome": "skipped", "conclusion": "skipped"}) } else { Value::Null });
             }
             continue;
         };
         let (n, t) = (i + 1, Instant::now());
         let wd = Path::new(host.runner()[0]).join(wd.as_deref().unwrap_or("")).display().to_string();
-        let ran = host.exec(n, script, shell, &wd, &carried.env_for(host, leg, sha, n, env, &step.env_keys));
+        let ran = host.exec(n, script, shell, &wd, &carried.env_for(host, leg, sha, n, &so_far.env, env, &step.env_keys));
         r.duration_ms = t.elapsed().as_millis() as u64;
         let (mut timed_out, mut outputs) = (false, Map::new());
         let ok = match ran {
@@ -163,7 +160,7 @@ pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Pa
                     Ok(()) => r.log = Some(format!(".looka/ci/{}/{key}/{n}.log", &sha[..12])),
                     Err(e) => r.reason = Some(e),
                 }
-                let folded = if timeout { Err("timeout".to_string()) } else { carried.fold(host, n) };
+                let folded = if timeout { Err("timeout".to_string()) } else { carried.fold(host, n, &mut so_far.env) };
                 match folded {
                     Ok(o) => {
                         outputs = o;
@@ -177,9 +174,20 @@ pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Pa
             }
         };
         r.status = if ok { "passed" } else { "failed" }.into();
+        // a step that ran on what lkc doesn't know hands on nothing known: not its outputs or outcome, not what it set
+        // through `$GITHUB_ENV`, nor what any step after it does, which may run on that (`SoFar::taint`)
+        for w in &step.taint {
+            if !so_far.taint.contains(w) {
+                so_far.taint.push(w.clone());
+            }
+        }
         if let Some(id) = &step.id {
-            let (outcome, conclusion) = (if ok { "success" } else { "failure" }, if ok || step.continue_on_error { "success" } else { "failure" });
-            so_far.insert(id.clone(), json!({"outputs": outputs, "outcome": outcome, "conclusion": conclusion}));
+            if so_far.taint.is_empty() {
+                let (outcome, conclusion) = (if ok { "success" } else { "failure" }, if ok || step.continue_on_error { "success" } else { "failure" });
+                so_far.steps.insert(id.clone(), json!({"outputs": outputs, "outcome": outcome, "conclusion": conclusion}));
+            } else {
+                so_far.unknown_steps.insert(id.clone(), so_far.taint.clone());
+            }
         }
         if timed_out {
             out.reason = Some("timeout".into());
