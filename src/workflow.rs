@@ -344,17 +344,69 @@ fn cond(s: &str, cx: &Ctx, warn: &mut Vec<String>, actions: &[&str]) -> Result<b
     }
 }
 
-/// Why GitHub rejects the file for this job: an `if:` that reads a context its place doesn't allow, whether evaluation
-/// would reach it or not. A job's `if:` may read `github`, `needs`, `vars` and `inputs`; a step's, any context but
-/// `secrets`.
-fn invalid(job: &Value) -> Option<String> {
-    let check = |c: &Value, at: &str, allowed: &[&str]| {
-        let c = c.as_str()?;
-        let read = expr::contexts(expr::wrapped(c).unwrap_or(c)).ok()?; // what doesn't parse is `unsupported-if`
+/// The contexts each place allows, as GitHub's context-availability table has them (the workflow parser's schema where
+/// the two differ: a container or service `env` may read `steps`): the job fields that may read a matrix, and what the
+/// others add.
+const MATRIX_CTX: [&str; 6] = ["github", "needs", "strategy", "matrix", "vars", "inputs"];
+const STEP_CTX: [&str; 5] = ["job", "runner", "env", "secrets", "steps"];
+
+/// Every string in `v`, at any depth.
+fn strings(v: &Value) -> Vec<&str> {
+    match v {
+        Value::String(s) => vec![s],
+        Value::Array(a) => a.iter().flat_map(strings).collect(),
+        Value::Object(m) => m.values().flat_map(strings).collect(),
+        _ => vec![],
+    }
+}
+
+/// Why GitHub rejects the file for this job: an expression that reads a context its place doesn't allow, whether
+/// evaluation would reach it or not (an `if:` is one with or without `${{ }}`; elsewhere each `${{ }}` in a string
+/// counts, at any depth), an expression in a step's `shell` (none allowed), or a step id used twice (in any case).
+fn invalid(wf: &Value, job: &Value) -> Option<String> {
+    let with = |extra: &[&'static str]| MATRIX_CTX.iter().chain(extra).copied().collect::<Vec<_>>();
+    let check = |v: &Value, at: &str, allowed: &[&str]| {
+        let read = match v.as_str().filter(|_| at.ends_with(".if")) {
+            Some(c) => expr::contexts(expr::wrapped(c).unwrap_or(c)).unwrap_or_default(), // what doesn't parse is `unsupported-if`
+            None => strings(v).into_iter().flat_map(expr::text_contexts).collect(),
+        };
         read.into_iter().find(|r| !allowed.contains(&r.as_str())).map(|r| format!("invalid on GitHub: {r} is not allowed in {at}"))
     };
-    let step = ["github", "needs", "strategy", "matrix", "job", "runner", "env", "vars", "steps", "inputs"];
-    check(&job["if"], "jobs.<job_id>.if", &["github", "needs", "vars", "inputs"]).or_else(|| job["steps"].as_array()?.iter().find_map(|s| check(&s["if"], "jobs.<job_id>.steps.if", &step)))
+    // a container's or service's own `env` and `credentials` allow more than the rest of it
+    let image = |c: &Value, at: &str| match c.as_object() {
+        Some(m) => m.iter().find_map(|(k, v)| match k.as_str() {
+            "env" => check(v, at, &with(&STEP_CTX)),
+            "credentials" => check(v, at, &with(&["secrets", "env"])),
+            _ => check(v, at, &MATRIX_CTX),
+        }),
+        None => check(c, at, &MATRIX_CTX),
+    };
+    let step = with(&STEP_CTX);
+    let step_if: Vec<&str> = step.iter().copied().filter(|c| *c != "secrets").collect();
+    let steps = job["steps"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut ids: Vec<&str> = vec![];
+    check(&wf["env"], "env", &["github", "secrets", "inputs", "vars"])
+        .or_else(|| check(&job["if"], "jobs.<job_id>.if", &["github", "needs", "vars", "inputs"]))
+        .or_else(|| check(&job["env"], "jobs.<job_id>.env", &with(&["secrets"])))
+        .or_else(|| ["runs-on", "timeout-minutes", "continue-on-error"].iter().find_map(|k| check(&job[*k], &format!("jobs.<job_id>.{k}"), &MATRIX_CTX)))
+        .or_else(|| check(&job["strategy"], "jobs.<job_id>.strategy", &["github", "needs", "vars", "inputs"]))
+        .or_else(|| image(&job["container"], "jobs.<job_id>.container"))
+        .or_else(|| job["services"].as_object()?.values().find_map(|s| image(s, "jobs.<job_id>.services")))
+        .or_else(|| {
+            steps.iter().find_map(|s| {
+                let fields = ["env", "with", "name", "run", "timeout-minutes", "continue-on-error", "working-directory"];
+                check(&s["if"], "jobs.<job_id>.steps.if", &step_if)
+                    .or_else(|| fields.iter().find_map(|k| check(&s[*k], &format!("jobs.<job_id>.steps.{k}"), &step)))
+                    .or_else(|| strings(&s["shell"]).iter().any(|t| t.contains("${{")).then(|| "invalid on GitHub: an expression is not allowed in jobs.<job_id>.steps.shell".to_string()))
+            })
+        })
+        .or_else(|| {
+            steps.iter().filter_map(|s| s["id"].as_str()).find_map(|id| {
+                let twice = ids.iter().any(|i| i.eq_ignore_ascii_case(id));
+                ids.push(id);
+                twice.then(|| format!("invalid on GitHub: the step id {id} is used twice"))
+            })
+        })
 }
 
 /// `cx` with `raw` (an `env:` map) on top of its env; each value may use `${{ }}` over the env visible at its level,
@@ -776,7 +828,7 @@ impl Planner<'_> {
         base.github = self.ctx.github.clone();
         base.timeout_min = job["timeout-minutes"].as_str().and_then(|t| t.trim().parse().ok()).unwrap_or(15);
         base.runs_on = job["runs-on"].as_str().unwrap_or("").to_string();
-        if let Some(r) = invalid(job) {
+        if let Some(r) = invalid(&self.wf, job) {
             return vec![base.not_run(r)];
         }
         let mut warn = vec![]; // what the job's `if:` read empty, carried by its run steps
@@ -925,7 +977,7 @@ fn legs_noted(workflow: &str, src: &str, dockerfiles: &[String], ctx: &Ctx, note
         // whose `if:` is false for sure is skipped: one false only here (`if: unknown locally`) is planned, not run. One
         // GitHub rejects is planned too, as not-run: GitHub rejects the whole file.
         let unsupported = |c: &str| cond(c, ctx, &mut vec![], &planner.actions).is_err_and(|r| r.starts_with("unsupported-if"));
-        let skipped = needs_of(job).iter().any(|d| off.contains(&d)) && !job["if"].as_str().is_some_and(unsupported) && invalid(job).is_none();
+        let skipped = needs_of(job).iter().any(|d| off.contains(&d)) && !job["if"].as_str().is_some_and(unsupported) && invalid(&planner.wf, job).is_none();
         let legs = if skipped { vec![] } else { planner.job(n, found.iter().find(|(f, _)| f == n).map(|f| f.1), notes) };
         if legs.is_empty() {
             off.push(n);
@@ -1495,6 +1547,57 @@ mod tests {
         let got: Vec<_> = legs(".github/workflows/ci.yml", &src, &[], &cx).iter().map(|l| (l.job.clone(), l.at, l.reason.clone())).collect();
         let bad = |j: &str, c: &str, at: &str| (j.to_string(), Where::NotRun, Some(format!("invalid on GitHub: {c} is not allowed in jobs.<job_id>.{at}")));
         assert_eq!(got, [bad("secret", "secrets", "if"), bad("unreached", "secrets", "if"), bad("env", "env", "if"), bad("matrix", "matrix", "if"), bad("step", "secrets", "steps.if"), bad("after_off", "secrets", "steps.if"), ("ok".to_string(), Where::Docker, None)]);
+    }
+
+    /// GitHub checks every expression against the contexts its place allows (the docs' context-availability table, the
+    /// workflow parser's schema where they differ), reached or not, and rejects the whole file otherwise; and a step id
+    /// used twice in a job, in any case. Each such job is not run, naming the place; a valid one in each place runs.
+    #[test]
+    fn a_context_its_place_does_not_allow_is_invalid_on_github() {
+        let job = |name: &str, body: &str| format!("  {name}:\n    runs-on: ubuntu-latest\n{body}");
+        let step = |name: &str, fields: &str| job(name, &format!("    steps:\n      - {fields}\n"));
+        let jobs = [
+            job("jobenv", "    env:\n      A: ${{ env.X }}\n    steps:\n      - run: a\n"),
+            "  runson:\n    runs-on: ${{ secrets.R }}\n    steps:\n      - run: a\n".to_string(),
+            job("strategy", "    strategy:\n      matrix:\n        os: ${{ fromJSON(matrix.x) }}\n    steps:\n      - run: a\n"),
+            job("container", "    container: ${{ env.IMG }}\n    steps:\n      - run: a\n"),
+            job("services", "    services:\n      db:\n        image: ${{ secrets.IMG }}\n    steps:\n      - run: a\n"),
+            job("jobtimeout", "    timeout-minutes: ${{ env.T }}\n    steps:\n      - run: a\n"),
+            job("jobcoe", "    continue-on-error: ${{ secrets.C }}\n    steps:\n      - run: a\n"),
+            step("with", "uses: actions/checkout@v4\n        with:\n          ref: ${{ foo.ref }}"),
+            step("name", "name: ${{ bar.x }}\n        run: a"),
+            step("steptimeout", "timeout-minutes: ${{ baz.t }}\n        run: a"),
+            step("stepenv", "env:\n          A: ${{ jobs.x }}\n        run: a"),
+            step("wd", "working-directory: ${{ qux }}\n        run: a"),
+            step("run", "run: echo ${{ nope.x }}"),
+            step("shell", "shell: ${{ matrix.sh }}\n        run: a"),
+            job("dupid", "    steps:\n      - id: build\n        run: a\n      - id: Build\n        run: b\n"),
+            job("ok", "    env:\n      S: ${{ secrets.S }}\n    container:\n      image: node:22\n      env:\n        E: ${{ env.X }} ${{ secrets.Y }}\n      credentials:\n        password: ${{ secrets.P }}\n    steps:\n      - id: a\n        name: ${{ env.N }}\n        timeout-minutes: ${{ matrix.t || 5 }}\n        continue-on-error: ${{ secrets.C == '' }}\n        working-directory: ${{ runner.temp }}\n        env:\n          X: ${{ steps.b.outputs.x }} ${{ job.status }}\n        run: echo ${{ secrets.S }}\n      - id: b\n        uses: actions/setup-node@v4\n        with:\n          node-version: ${{ needs.x.outputs.v }}\n"),
+        ]
+        .concat();
+        let got: Vec<_> = plan_of(&format!("on: pull_request\njobs:\n{jobs}")).iter().map(|l| (l.job.clone(), l.reason.clone().unwrap_or_default())).collect();
+        let bad = |j: &str, c: &str, at: &str| (j.to_string(), format!("invalid on GitHub: {c} is not allowed in jobs.<job_id>.{at}"));
+        let want = [
+            bad("jobenv", "env", "env"),
+            bad("runson", "secrets", "runs-on"),
+            bad("strategy", "matrix", "strategy"),
+            bad("container", "env", "container"),
+            bad("services", "secrets", "services"),
+            bad("jobtimeout", "env", "timeout-minutes"),
+            bad("jobcoe", "secrets", "continue-on-error"),
+            bad("with", "foo", "steps.with"),
+            bad("name", "bar", "steps.name"),
+            bad("steptimeout", "baz", "steps.timeout-minutes"),
+            bad("stepenv", "jobs", "steps.env"),
+            bad("wd", "qux", "steps.working-directory"),
+            bad("run", "nope", "steps.run"),
+            ("shell".to_string(), "invalid on GitHub: an expression is not allowed in jobs.<job_id>.steps.shell".to_string()),
+            ("dupid".to_string(), "invalid on GitHub: the step id Build is used twice".to_string()),
+        ];
+        assert_eq!(got[..want.len()], want);
+        assert!(!got[want.len()].1.starts_with("invalid"), "{:?}", got[want.len()]);
+        let l = plan_of("on: pull_request\nenv:\n  A: ${{ matrix.x }}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: a\n");
+        assert_eq!(l[0].reason.as_deref(), Some("invalid on GitHub: matrix is not allowed in env"), "the workflow's env");
     }
 
     /// GitHub's pattern for a secret in an `if:`: `env: HAS_TOKEN: ${{ secrets.TOKEN != '' }}`, then `if: env.HAS_TOKEN
