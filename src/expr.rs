@@ -242,9 +242,8 @@ const EVENT_KEYS: [&str; 10] = ["action", "number", "pull_request", "repository"
 /// `env`, `matrix` or `github.event` is null, and a missing secret or var is `''`, as on GitHub (and noted in `warn`).
 /// Unknown are: a missing secret, a `github` field lkc lacks, a null under a `github.event` key a pull_request payload
 /// has (any other key is null on GitHub too), an `env` value that read one of these. `github` and `runner` have fields
-/// with real values that lkc does not
-/// provide (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any other context (`steps`,
-/// `needs`, `inputs`, ...) is an error: all of these name the whole path.
+/// with real values that lkc does not provide (`github.token`, `runner.temp`, ...), so only the ones it does are
+/// allowed. Any other context (`steps`, `needs`, `inputs`, ...) is an error: all of these name the whole path.
 fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<(Value, bool), String> {
     let mut segs = p.split('.');
     let head = segs.next().unwrap_or("").to_ascii_lowercase();
