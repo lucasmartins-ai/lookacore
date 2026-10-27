@@ -139,9 +139,14 @@ pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Pa
             if off || step.kind == StepKind::Noop {
                 r.status = "passed".into();
             }
-            // a step GitHub skips reads `skipped`; one lkc stood in for or left out, null: what it gives is unknown here
+            // a step GitHub skips reads `skipped`; one lkc stood in for or left out, null: what it gives is unknown here,
+            // and so is any env key it may have set (an action exports some: `JAVA_HOME`, `pythonLocation`, ...)
             if let Some(id) = &step.id {
                 so_far.steps.insert(id.clone(), if off { json!({"outputs": {}, "outcome": "skipped", "conclusion": "skipped"}) } else { Value::Null });
+            }
+            let open = format!("{{key}} may come from {}", step.name);
+            if !off && !so_far.open.contains(&open) {
+                so_far.open.push(open);
             }
             continue;
         };

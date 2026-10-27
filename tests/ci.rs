@@ -1047,6 +1047,23 @@ fn continue_on_error_reads_github_env() {
     done(&dir, &home);
 }
 
+/// An action lkc stands in for may export env keys it doesn't see (`dtolnay/rust-toolchain` sets
+/// `CARGO_TERM_COLOR`): after one, a key nothing lkc ran set is unknown, not null, so the gated `exit 1` is not a
+/// silent pass. A step left out (skipped) may set it too, as GitHub may run it. A key the job sets stays known.
+#[test]
+fn an_env_key_after_a_stood_in_action_is_unknown() {
+    if !native_only() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  actionenv:\n    runs-on: macos-latest\n    env:\n      MINE: 'yes'\n    steps:\n      - uses: dtolnay/rust-toolchain@stable\n      - name: gated by an env the action exports\n        if: env.CARGO_TERM_COLOR == 'always'\n        run: exit 1\n      - run: echo a\n      - name: late, same key\n        if: env.CARGO_TERM_COLOR == 'always'\n        run: exit 1\n      - name: a key the job sets\n        if: env.MINE == 'yes'\n        run: echo mine\n";
+    let (dir, home) = wf_repo("actionenv", wf);
+    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    let unknown = |from: &str| vec![(json!("skipped"), json!(format!("if: unknown locally (env.CARGO_TERM_COLOR may come from {from})")))];
+    let (first, then) = (unknown("dtolnay/rust-toolchain@stable"), unknown("dtolnay/rust-toolchain@stable; env.CARGO_TERM_COLOR may come from gated by an env the action exports"));
+    assert_eq!((code, step_at(&v, 1), step_at(&v, 3), step_at(&v, 4)[0].0.clone()), (2, first, then, json!("passed")), "{v}");
+    done(&dir, &home);
+}
+
 /// Names in `tmp` that start `lkc-ci-<pid>-`: what run `pid` left there.
 fn left_by(tmp: &Path, pid: u32) -> Vec<String> {
     let prefix = format!("lkc-ci-{pid}-");
