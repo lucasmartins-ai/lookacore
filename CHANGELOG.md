@@ -6,6 +6,10 @@
   name, TS/rustc code), severity and message, and each baseline failure excuses one. Before, any look-alike
   excused all: one old `AssertionError` in a test file, or one old `Object is possibly 'undefined'.`, let every
   new one in that file through as PASS.
+- **An unread failure the base reproduces is pre-existing.** A failing check whose output no parser reads (an
+  Xcode scheme without a test action, a broken fixture project) counted as introduced on every change. It is now
+  pre-existing when the base fails with the same exit code, also unread, and already printed every error line it
+  prints (numbers and the checkout's path aside). Any other unread failure still counts as introduced.
 - **`--ci` stops when a service can't start.** A service with no local binary, or an image other than
   Postgres/Redis, now exits 2 (MCP: an error) before any setup step or test runs. Before, the job ran on with its
   URLs still naming the CI port on this machine, so a migration or seed could reach the developer's own database.

@@ -9,7 +9,8 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use regex::Regex;
+use std::sync::{mpsc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,6 +38,9 @@ pub struct Evidence {
     pub duration_ms: u128,
     pub diagnostics: Vec<Diagnostic>,
     pub output_tail: String,
+    /// with `--changed`: a failure no parser read that the baseline reproduces (see `attribute`)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preexisting: bool,
 }
 
 #[derive(Serialize)]
@@ -92,6 +96,7 @@ pub fn exec(root: &Path, comp: &Component, cmd: &Cmd, timeout: Duration) -> Evid
         duration_ms: 0,
         diagnostics: vec![],
         output_tail: String::new(),
+        preexisting: false,
     };
     let spawned = Command::new("sh")
         .arg("-c")
@@ -388,9 +393,15 @@ fn attribute(root: &Path, map: &ProjectMap, results: &mut [Evidence], changed: &
         if e.kind == "test" && !e.timed_out {
             rerun_alone(root, map, e, changed, timeout);
         }
+        // a failure no parser read can't be matched diagnostic by diagnostic: it is pre-existing only when the base
+        // failed the same way (same exit code, also unread) and already printed every error line it prints
+        e.preexisting = e.diagnostics.is_empty() && !e.timed_out && !before.ok && before.diagnostics.is_empty() && before.exit_code == e.exit_code && {
+            let now = error_lines(&e.output_tail, root);
+            !now.is_empty() && now.iter().all(|l| before.errors.contains(l))
+        };
         let new = e.diagnostics.iter().filter(|x| !x.preexisting && !x.flaky).count();
-        // a failure we can't parse, or a run cut short, can't be attributed: count it as introduced
-        introduced += if e.diagnostics.is_empty() || e.timed_out { new.max(1) } else { new };
+        // any other failure we can't parse, or a run cut short, can't be attributed: count it as introduced
+        introduced += if e.preexisting { 0 } else if e.diagnostics.is_empty() || e.timed_out { new.max(1) } else { new };
     }
     Ok(introduced)
 }
@@ -409,6 +420,22 @@ fn mark_preexisting(diags: &mut [Diagnostic], before: &[Diagnostic]) {
             x.preexisting = true;
         }
     }
+}
+
+/// The error lines of a failure no parser read, comparable across checkouts: colours, the checkout's own path (the
+/// baseline runs in a temporary clone) and numbers (durations, pids, counts) left out.
+fn error_lines(out: &str, root: &Path) -> Vec<String> {
+    static ERR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:error|fail|fatal|exception|panic)").unwrap());
+    static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").unwrap());
+    let root = root.display().to_string();
+    let mut v: Vec<String> = diag::strip_ansi(out)
+        .lines()
+        .filter(|l| ERR.is_match(l))
+        .map(|l| NUM.replace_all(&l.replace(&root, ""), "#").trim().to_string())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// Runs the closures on their own threads and returns their results in order.
@@ -527,7 +554,7 @@ fn run_baselines(root: &Path, map: &ProjectMap, bk: &BaseKey, jobs: &[(String, S
         if before.timed_out || before.exit_code.is_none() {
             continue; // not a baseline worth remembering; the failure stays unattributed
         }
-        let b = Baseline { ok: before.ok, exit_code: before.exit_code, diagnostics: before.diagnostics };
+        let b = Baseline { ok: before.ok, exit_code: before.exit_code, errors: error_lines(&before.output_tail, &base_root), diagnostics: before.diagnostics };
         let _ = fs::write(bk.path(&comp.dir, &cmd.run), serde_json::to_string(&b).unwrap_or_default());
     }
     let _ = fs::remove_dir_all(&base);
@@ -576,6 +603,9 @@ struct Baseline {
     ok: bool,
     exit_code: Option<i32>,
     diagnostics: Vec<Diagnostic>,
+    /// `error_lines` of the output, for failures no parser read
+    #[serde(default)]
+    errors: Vec<String>,
 }
 
 fn save(root: &Path, r: &Report) -> std::io::Result<String> {
@@ -618,7 +648,9 @@ pub fn render(r: &Report) -> String {
             s += &format!("    runner: {}\n", sum.split_whitespace().collect::<Vec<_>>().join(" "));
         }
         if !e.ok {
-            if e.diagnostics.is_empty() {
+            if e.preexisting {
+                s += &format!("  … pre-existing on {at}: it fails the same way there (not caused by these changes)\n");
+            } else if e.diagnostics.is_empty() {
                 let lines: Vec<&str> = e.output_tail.lines().collect();
                 s += &lines[lines.len().saturating_sub(20)..].iter().map(|l| format!("    {l}\n")).collect::<String>();
             } else {

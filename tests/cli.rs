@@ -217,6 +217,34 @@ fn verify_changed_separates_preexisting_from_introduced_failures() {
 }
 
 #[test]
+fn verify_changed_matches_unparsed_failures_against_the_base() {
+    // a component whose tests already fail on HEAD with output no parser reads (an Xcode scheme without a test
+    // action, a broken fixture): it must not block every change, nor hide a different failure
+    let dir = std::env::temp_dir().join(format!("looka-test-{}-unparsed", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(dir.join("Makefile"), "test:\n\t@sh tests/smoke.sh\n").unwrap();
+    let smoke = dir.join("tests/smoke.sh");
+    std::fs::write(&smoke, "echo 'fatal: scheme Probe has no test action' >&2\nexit 3\n").unwrap();
+    let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    let root = dir.to_str().unwrap();
+
+    std::fs::write(&smoke, "# harmless\necho 'fatal: scheme Probe has no test action' >&2\nexit 3\n").unwrap();
+    let (code, same) = looka(&["verify", "--changed", "--kinds", "test", "--root", root]);
+    assert_eq!((code, &same["introduced"]), (0, &Value::from(0)), "the base fails the same way: pre-existing: {same}");
+    assert_eq!(same["results"][0]["preexisting"], true, "{same}");
+
+    std::fs::write(&smoke, "echo 'fatal: cannot open table players' >&2\nexit 3\n").unwrap();
+    let (code, other) = looka(&["verify", "--changed", "--kinds", "test", "--root", root]);
+    assert_eq!(code, 1, "same exit code, different error: introduced: {other}");
+    assert_eq!(other["introduced"], 1, "{other}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn plugin_gate_runs_nothing_in_an_untrusted_repo() {
     let dir = scratch("py-app");
     let cfg = dir.join(".cfg");
