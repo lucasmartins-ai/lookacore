@@ -1083,6 +1083,21 @@ fn a_steps_own_timeout_fails_it() {
     done(&dir, &home);
 }
 
+/// GitHub's runner refuses `NODE_OPTIONS` (any case) in `$GITHUB_ENV` and says so; the other keys go through.
+#[test]
+fn github_env_cannot_set_node_options() {
+    if !native_only() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  mac:\n    runs-on: macos-latest\n    steps:\n      - run: printf 'NODE_OPTIONS=--no-such-flag\\nnode_options=x\\nOK=1\\n' >> \"$GITHUB_ENV\"\n      - run: test -z \"$NODE_OPTIONS\" && test -z \"$node_options\" && test \"$OK\" = 1\n      - if: env.NODE_OPTIONS != ''\n        run: exit 1\n";
+    let (dir, home) = wf_repo("nodeopts", wf);
+    let (code, v) = ci_json(&dir, &home, &[("NODE_OPTIONS", ""), NO_DOCKER]);
+    let s = &v["legs"][0]["steps"];
+    assert_eq!((code, &s[1]["status"], &s[2]["status"], &s[2]["log"]), (0, &json!("passed"), &json!("passed"), &Value::Null), "{v}");
+    assert_eq!(s[0]["warnings"], json!(["$GITHUB_ENV can't set NODE_OPTIONS (GitHub's runner refuses it)", "$GITHUB_ENV can't set node_options (GitHub's runner refuses it)"]), "{v}");
+    done(&dir, &home);
+}
+
 /// Names in `tmp` that start `lkc-ci-<pid>-`: what run `pid` left there.
 fn left_by(tmp: &Path, pid: u32) -> Vec<String> {
     let prefix = format!("lkc-ci-{pid}-");

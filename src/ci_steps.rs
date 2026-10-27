@@ -64,6 +64,9 @@ fn file_cmds(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
+/// What GitHub's runner refuses to set through `$GITHUB_ENV`, in any case (`SetEnvFileCommand`'s block list).
+const BLOCKED: [&str; 1] = ["NODE_OPTIONS"];
+
 /// What steps hand to the ones after them besides `SoFar`: `$GITHUB_PATH` entries.
 #[derive(Default)]
 struct Carried {
@@ -95,8 +98,9 @@ impl Carried {
     }
 
     /// Reads step `n`'s `$GITHUB_*` files back into `carried` and the PATH entries, and returns its outputs
-    /// (`$GITHUB_OUTPUT`), for `steps.<id>.outputs`. A malformed file fails the step, as on GitHub.
-    fn fold(&mut self, host: &dyn Host, n: usize, carried: &mut BTreeMap<String, String>) -> Result<Map<String, Value>, String> {
+    /// (`$GITHUB_OUTPUT`), for `steps.<id>.outputs`. A malformed file fails the step, as on GitHub. A key the runner
+    /// refuses in `$GITHUB_ENV` (`BLOCKED`, any case) is left out, and the step's `warn` says so.
+    fn fold(&mut self, host: &dyn Host, n: usize, carried: &mut BTreeMap<String, String>, warn: &mut Vec<String>) -> Result<Map<String, Value>, String> {
         let gh = host.runner()[3];
         let cat = |f: &str| host.read(&format!("{gh}/{f}{n}"));
         let env = file_cmds(&cat("env")).map_err(|e| format!("GITHUB_ENV: {e}"))?;
@@ -105,7 +109,13 @@ impl Carried {
         if !path.is_empty() && self.base_path.is_empty() {
             self.base_path = host.base_path().map_err(|e| format!("GITHUB_PATH: {e}"))?.trim().to_string();
         }
-        carried.extend(env);
+        for (k, v) in env {
+            if BLOCKED.iter().any(|b| b.eq_ignore_ascii_case(&k)) {
+                warn.push(format!("$GITHUB_ENV can't set {k} (GitHub's runner refuses it)"));
+            } else {
+                carried.insert(k, v);
+            }
+        }
         self.path.extend(path);
         Ok(outputs.into_iter().map(|(k, v)| (k, Value::String(v))).collect())
     }
@@ -173,7 +183,7 @@ pub fn run(host: &dyn Host, leg: &Leg, out: &mut LegResult, sha: &str, logs: &Pa
                     Ok(()) => r.log = Some(format!(".looka/ci/{}/{key}/{n}.log", &sha[..12])),
                     Err(e) => r.reason = Some(e),
                 }
-                let folded = if timeout { Err("timeout".to_string()) } else { carried.fold(host, n, &mut so_far.env) };
+                let folded = if timeout { Err("timeout".to_string()) } else { carried.fold(host, n, &mut so_far.env, &mut r.warnings) };
                 match folded {
                     Ok(o) => {
                         outputs = o;
