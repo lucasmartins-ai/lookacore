@@ -493,19 +493,10 @@ fn github_workspace_on_a_native_leg_is_its_temp_dir() {
 /// The workspace is what `actions/checkout` leaves, not `git archive`'s output: `export-ignore` keeps nothing out.
 #[test]
 fn export_ignore_does_not_thin_the_workspace() {
-    if !docker_up() {
-        return;
-    }
-    let job = |name: &str, os: &str| format!("  {name}:\n    runs-on: {os}\n    steps:\n      - run: test -f tests/t.txt && test \"$(cat subst.txt)\" = '$Format:%H$'\n");
-    let wf = ["on: pull_request\njobs:\n".to_string(), job("linux", "ubuntu-latest"), job("mac", "macos-latest")].concat();
+    let Some(wf) = local_jobs("          test -f tests/t.txt\n          test \"$(cat subst.txt)\" = '$Format:%H$'\n", "") else { return };
     let (dir, home) = wf_repo("exportignore", &wf);
     commit_files(&dir, &[(".gitattributes", "tests export-ignore\nsubst.txt export-subst\n"), ("tests/t.txt", "t\n"), ("subst.txt", "$Format:%H$")]);
-    let (code, v) = ci_json(&dir, &home, &[]);
-    let status = |i: usize| (&v["legs"][i]["where"], &v["legs"][i]["steps"][0]["status"]);
-    assert_eq!(status(0), (&json!("docker"), &json!("passed")), "{v}");
-    if cfg!(target_os = "macos") {
-        assert_eq!((code, status(1)), (0, (&json!("native"), &json!("passed"))), "{v}");
-    }
+    all_pass(&dir, &home, "HEAD", &[]);
     done(&dir, &home);
 }
 
@@ -535,9 +526,9 @@ fn local_jobs(check: &str, linux: &str) -> Option<String> {
     Some(format!("on: pull_request\njobs:\n{}", jobs.concat()))
 }
 
-/// `lkc ci --json --rev HEAD~1` with `env`, asserting it ran every leg and each passed.
-fn all_pass_at_parent(dir: &Path, home: &Path, env: &[(&str, &str)]) {
-    let (code, out) = lkc_ci(dir, home, &["--json", "--rev", "HEAD~1"], env);
+/// `lkc ci --json --rev <rev>` with `env`, asserting it ran every leg and each passed.
+fn all_pass(dir: &Path, home: &Path, rev: &str, env: &[(&str, &str)]) {
+    let (code, out) = lkc_ci(dir, home, &["--json", "--rev", rev], env);
     let v: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
     let legs = v["legs"].as_array().unwrap();
     let ok = legs.iter().all(|l| matches!(l["where"].as_str(), Some("docker" | "native")) && l["steps"][0]["status"] == "passed");
@@ -552,7 +543,7 @@ fn the_workspace_is_a_shallow_clone_on_every_leg() {
     let (dir, home) = wf_repo("gitws", &wf);
     commit_files(&dir, &[("dir/b.txt", "b\n")]);
     commit_files(&dir, &[("c.txt", "c\n")]);
-    all_pass_at_parent(&dir, &home, &[]);
+    all_pass(&dir, &home, "HEAD~1", &[]);
     done(&dir, &home);
 }
 
@@ -573,7 +564,7 @@ fn a_git_hook_env_does_not_reach_the_source_repo() {
     commit_files(&dir, &[("c.txt", "c\n")]);
     let before = repo_state(&dir);
     let (git_dir, index) = (dir.join(".git").display().to_string(), dir.join(".git/index").display().to_string());
-    all_pass_at_parent(&dir, &home, &[("GIT_DIR", &git_dir), ("GIT_INDEX_FILE", &index)]);
+    all_pass(&dir, &home, "HEAD~1", &[("GIT_DIR", &git_dir), ("GIT_INDEX_FILE", &index)]);
     let after = repo_state(&dir);
     assert_eq!(after.0, before.0, "the source repo's HEAD, refs, objects, config or shallow file changed");
     assert!(after.1 == before.1, "the source repo's index changed");

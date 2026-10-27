@@ -238,16 +238,18 @@ fn image(leg: &Leg, top: &Path, sha: &str) -> Result<String, String> {
     Ok(tag)
 }
 
-/// The commit in `dir` as `actions/checkout` leaves it with its default `fetch-depth: 1` (never the working tree). The
-/// files are read into a throwaway index and checked out of it (`git archive` would apply `export-ignore` and
-/// `export-subst`; a checkout doesn't); then `dir/.git` gets the commit (`clone_one`).
+/// The commit in `dir` as `actions/checkout` leaves it with its defaults, `fetch-depth: 1` and `lfs: false` (never the
+/// working tree). The files are read into a throwaway index and checked out of it (`git archive` would apply
+/// `export-ignore` and `export-subst`; a checkout doesn't), LFS files as their pointers, as actions/checkout leaves them
+/// (a smudge would go to the network and cache into the source's `.git/lfs`); then `dir/.git` gets the commit.
 pub fn checkout(top: &Path, sha: &str, dir: &Path) -> Result<(), String> {
     let mut index = dir.as_os_str().to_owned();
     index.push(".index");
     let mut prefix = std::ffi::OsString::from("--prefix=");
     prefix.push(dir);
     prefix.push("/");
-    let done = git_at(top, Some(&index), &["read-tree", sha]).and_then(|_| git_at(top, Some(&index), &["checkout-index".as_ref(), "-a".as_ref(), prefix.as_os_str()]));
+    let env = [("GIT_INDEX_FILE", index.as_os_str()), ("GIT_LFS_SKIP_SMUDGE", "1".as_ref())];
+    let done = git_at(top, &env, &["read-tree", sha]).and_then(|_| git_at(top, &env, &["checkout-index".as_ref(), "-a".as_ref(), prefix.as_os_str()]));
     let _ = std::fs::remove_file(&index);
     done.and_then(|_| clone_one(top, sha, dir))
 }
@@ -264,9 +266,9 @@ fn git_cmd<S: AsRef<std::ffi::OsStr>>(at: &Path, args: &[S]) -> Command {
     c
 }
 
-/// `git_cmd`, run; `index` is its `GIT_INDEX_FILE`.
-fn git_at<S: AsRef<std::ffi::OsStr>>(at: &Path, index: Option<&std::ffi::OsStr>, args: &[S]) -> Result<(), String> {
-    let o = git_cmd(at, args).envs(index.map(|i| ("GIT_INDEX_FILE", i))).output().map_err(|e| format!("git: {e}"))?;
+/// `git_cmd` with `env` on top, run.
+fn git_at<S: AsRef<std::ffi::OsStr>>(at: &Path, env: &[(&str, &std::ffi::OsStr)], args: &[S]) -> Result<(), String> {
+    let o = git_cmd(at, args).envs(env.iter().copied()).output().map_err(|e| format!("git: {e}"))?;
     let name = args.first().map_or(String::new(), |a| a.as_ref().to_string_lossy().into_owned());
     if o.status.success() { Ok(()) } else { Err(format!("git {name}: {}", why(&o.stderr))) }
 }
@@ -277,7 +279,7 @@ fn git_at<S: AsRef<std::ffi::OsStr>>(at: &Path, index: Option<&std::ffi::OsStr>,
 /// alternates: the container can't see `top`, and a native workspace must not need it afterwards. Nothing of this host
 /// goes in: no template, no `FETCH_HEAD` (the source's path), no reflog.
 fn clone_one(top: &Path, sha: &str, dir: &Path) -> Result<(), String> {
-    let git = |args: &[&str]| git_at(dir, None, args);
+    let git = |args: &[&str]| git_at(dir, &[], args);
     git(&["init", "-q", "--template="])?;
     git(&["fetch", "-q", "--no-write-fetch-head", "--depth=1", "--no-tags", "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack", &top.to_string_lossy(), sha])?;
     git(&["update-ref", "--no-deref", "HEAD", sha])?;
@@ -304,8 +306,9 @@ fn linux_config(dir: &Path) -> Result<(), String> {
 }
 
 /// Run in the job container once the workspace is in: the index's stat data, which tar can't carry, refreshed where
-/// the files now are. An image without git has no use for it.
-const IN_CONTAINER: &str = "command -v git >/dev/null || exit 0; git update-index -q --refresh";
+/// the files now are. Best effort: an image without git, or whose git refuses `/work` (another user's files, "dubious
+/// ownership"), has steps that may never use git, and a failure here would fail the leg for them.
+const IN_CONTAINER: &str = "git update-index -q --refresh 2>/dev/null || :";
 
 /// `tar -c | docker exec -i <c> tar -x` from `dir` into `/work`: the files root's and without macOS metadata (`._*`
 /// files, xattrs), as on a runner.
@@ -578,7 +581,8 @@ mod tests {
         git(&src, &["add", "."]);
         git(&src, &["commit", "-q", "-m", "a"]);
         checkout(&src, &git(&src, &["rev-parse", "HEAD"]), &ws).unwrap();
-        let get = |k: &str| String::from_utf8(Command::new("git").arg("-C").arg(&ws).args(["config", "--get", k]).output().unwrap().stdout).unwrap();
+        // the streamed file only: a dev machine's ~/.gitconfig may set either key
+        let get = |k: &str| String::from_utf8(Command::new("git").arg("-C").arg(&ws).args(["config", "--local", "--get", k]).output().unwrap().stdout).unwrap();
         if cfg!(target_os = "macos") {
             assert_eq!(get("core.precomposeunicode"), "true\n", "the native workspace keeps the host's");
         }
