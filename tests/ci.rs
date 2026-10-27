@@ -468,6 +468,28 @@ fn needs_order_is_respected() {
     done(&dir, &home);
 }
 
+/// The final review's M4 repro end to end. A local push is a same-repo PR, so `preview` runs, `e2e` (which needs it)
+/// runs and fails, and the run fails, as on GitHub. With `preview` gated on a secret this host lacks, neither runs and
+/// the run is not verified: never a pass with `e2e` dropped.
+#[test]
+fn a_job_github_may_run_is_never_dropped() {
+    if !docker_up() {
+        return;
+    }
+    let wf = |cond: &str| format!("on: pull_request\njobs:\n  preview:\n    if: {cond}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo preview\n  e2e:\n    needs: preview\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 1\n  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n");
+    let legs = |v: &Value| v["legs"].as_array().unwrap().iter().map(|l| (l["job"].clone(), l["where"].clone(), l["reason"].clone(), l["steps"][0]["status"].clone())).collect::<Vec<_>>();
+    let row = |job: &str, at: &str, reason: Value, status: &str| (json!(job), json!(at), reason, json!(status));
+    let (dir, home) = wf_repo("samerepo", &wf("github.event.pull_request.head.repo.full_name == github.repository"));
+    let (code, v) = ci_json(&dir, &home, &[]);
+    assert_eq!((code, legs(&v)), (1, vec![row("preview", "docker", Value::Null, "passed"), row("e2e", "docker", Value::Null, "failed"), row("unit", "docker", Value::Null, "passed")]), "{v}");
+    done(&dir, &home);
+    let (dir, home) = wf_repo("nosecret", &wf("secrets.DEPLOY_TOKEN != ''"));
+    let (code, v) = ci_json(&dir, &home, &[]);
+    let unknown = json!("if: unknown locally (secret DEPLOY_TOKEN missing)");
+    assert_eq!((code, legs(&v)), (2, vec![row("preview", "not-run", unknown, "not-run"), row("e2e", "not-run", json!("needs: preview did not run locally"), "not-run"), row("unit", "docker", Value::Null, "passed")]), "{v}");
+    done(&dir, &home);
+}
+
 /// The `--json` shape LookATester's `ci` check reads, pinned; and the human output, one line per leg and per failed
 /// step, with secrets masked in both.
 #[test]

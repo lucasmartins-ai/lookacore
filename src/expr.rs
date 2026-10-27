@@ -232,10 +232,11 @@ fn get_ci<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {
 }
 
 /// A context path. An unknown property of `env`, `matrix` or `github.event` is null, and a missing secret or var is
-/// `''`, as on GitHub (and noted in `warn`). `github` and `runner` have fields with real values that lkc does not
-/// provide (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any other context (`steps`,
-/// `needs`, `inputs`, ...) is an error: all of these name the whole path.
-fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
+/// `''`, as on GitHub (and noted in `warn`). A missing secret and a null `github.event` field are noted in `unknown` as
+/// well: GitHub may have a value there. `github` and `runner` have fields with real values that lkc does not provide
+/// (`github.token`, `runner.temp`, ...), so only the ones it does are allowed. Any other context (`steps`, `needs`,
+/// `inputs`, ...) is an error: all of these name the whole path.
+fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<Value, String> {
     let mut segs = p.split('.');
     let head = segs.next().unwrap_or("").to_ascii_lowercase();
     let (map, known, missing): (&Map<String, Value>, Option<&[&str]>, Option<&str>) = match head.as_str() {
@@ -255,21 +256,30 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
     if known.is_some_and(|k| !k.iter().any(|n| n.eq_ignore_ascii_case(first))) {
         return Err(p.to_string());
     }
+    let note = |to: &mut Vec<String>, w: String| {
+        if !to.contains(&w) {
+            to.push(w);
+        }
+    };
     let mut cur = get_ci(map, first);
     if let (Some(what), None) = (missing, cur) {
-        let w = format!("{what} {first} was empty");
-        if !warn.contains(&w) {
-            warn.push(w);
+        note(warn, format!("{what} {first} was empty"));
+        if what == "secret" {
+            note(unknown, format!("secret {first} missing")); // a var GitHub lacks is '' there too
         }
         return Ok(Value::String(String::new())); // what GitHub gives for a missing secret or var
     }
     for s in segs {
         cur = cur.and_then(Value::as_object).and_then(|m| get_ci(m, s));
     }
-    Ok(cur.cloned().unwrap_or(Value::Null))
+    let v = cur.cloned().unwrap_or(Value::Null);
+    if v.is_null() && head == "github" && first.eq_ignore_ascii_case("event") {
+        note(unknown, format!("{p} is null here"));
+    }
+    Ok(v)
 }
 
-fn call(name: &str, args: &[Node], ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
+fn call(name: &str, args: &[Node], ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<Value, String> {
     let f = name.to_ascii_lowercase();
     let want = match f.as_str() {
         "startswith" | "contains" => 2,
@@ -279,7 +289,7 @@ fn call(name: &str, args: &[Node], ctx: &Ctx, warn: &mut Vec<String>) -> Result<
     if args.len() != want {
         return Err(format!("{name}: takes {want} argument(s)"));
     }
-    let a = args.iter().map(|n| ev(n, ctx, warn)).collect::<Result<Vec<_>, _>>()?;
+    let a = args.iter().map(|n| ev(n, ctx, warn, unknown)).collect::<Result<Vec<_>, _>>()?;
     Ok(match f.as_str() {
         "startswith" => Value::Bool(text(&a[0]).to_lowercase().starts_with(&text(&a[1]).to_lowercase())),
         "contains" => Value::Bool(match &a[0] {
@@ -290,22 +300,22 @@ fn call(name: &str, args: &[Node], ctx: &Ctx, warn: &mut Vec<String>) -> Result<
     })
 }
 
-fn ev(n: &Node, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
+fn ev(n: &Node, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<Value, String> {
     Ok(match n {
         Node::Lit(v) => v.clone(),
-        Node::Path(p) => path(p, ctx, warn)?,
-        Node::Not(x) => Value::Bool(!truthy(&ev(x, ctx, warn)?)),
+        Node::Path(p) => path(p, ctx, warn, unknown)?,
+        Node::Not(x) => Value::Bool(!truthy(&ev(x, ctx, warn, unknown)?)),
         // like GitHub's, `&&` and `||` yield an operand, and the right side is not evaluated when unreached
         Node::Bin(Op::And, a, b) => {
-            let l = ev(a, ctx, warn)?;
-            if truthy(&l) { ev(b, ctx, warn)? } else { l }
+            let l = ev(a, ctx, warn, unknown)?;
+            if truthy(&l) { ev(b, ctx, warn, unknown)? } else { l }
         }
         Node::Bin(Op::Or, a, b) => {
-            let l = ev(a, ctx, warn)?;
-            if truthy(&l) { l } else { ev(b, ctx, warn)? }
+            let l = ev(a, ctx, warn, unknown)?;
+            if truthy(&l) { l } else { ev(b, ctx, warn, unknown)? }
         }
-        Node::Bin(op, a, b) => Value::Bool(loose_eq(&ev(a, ctx, warn)?, &ev(b, ctx, warn)?) == (*op == Op::Eq)),
-        Node::Call(f, args) => call(f, args, ctx, warn)?,
+        Node::Bin(op, a, b) => Value::Bool(loose_eq(&ev(a, ctx, warn, unknown)?, &ev(b, ctx, warn, unknown)?) == (*op == Op::Eq)),
+        Node::Call(f, args) => call(f, args, ctx, warn, unknown)?,
     })
 }
 
@@ -315,10 +325,17 @@ pub fn eval(src: &str, ctx: &Ctx) -> Result<Value, String> {
 
 /// `eval`, noting each missing secret or var once in `warn`, as `interpolate_warn` does.
 pub fn eval_warn(src: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<Value, String> {
+    eval_known(src, ctx, warn, &mut vec![])
+}
+
+/// `eval_warn`, noting as well in `unknown` what it read that GitHub may have otherwise: a missing secret (`secret X
+/// missing`), a `github.event` field lkc doesn't fill (`github.event.x is null here`). Only what it evaluated: the
+/// right side of an `&&` or `||` it didn't reach reads nothing.
+pub fn eval_known(src: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<Value, String> {
     let mut p = Parser { toks: lex(src)?, at: 0 };
     let node = p.or()?;
     match p.toks.get(p.at) {
-        None => ev(&node, ctx, warn),
+        None => ev(&node, ctx, warn, unknown),
         Some(t) => Err(format!("unexpected {t:?}")),
     }
 }

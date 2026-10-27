@@ -5,7 +5,7 @@
 use crate::expr::{self, Ctx};
 use crate::yaml;
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::process::Command;
 
@@ -23,7 +23,8 @@ pub enum StepKind {
     Run { script: String, shell: String, wd: Option<String>, env: Map<String, Value> },
     /// Covered by the workspace, the image or the caches (checkout, setup-*, cache, artifacts), or its `if:` is false.
     Noop,
-    /// Left out, with the reason to report: `unsupported-uses: x/y@v1`, `unsupported-expression: …`, `unsupported-if: …`.
+    /// Left out, with the reason to report: `unsupported-uses: x/y@v1`, `unsupported-expression: …`, `unsupported-if: …`,
+    /// `if: unknown locally (…)`.
     Skip(String),
 }
 
@@ -66,7 +67,8 @@ pub struct Leg {
     pub image: Option<String>,
     /// `.looka/ci/<job>.Dockerfile`, which replaces `image` when the repo commits one
     pub dockerfile: Option<String>,
-    /// why the leg is `NotRun`: `needs-image`, `unsupported-if: …`, `unsupported-runs-on: …`, `unsupported-yaml`, …
+    /// why the leg is `NotRun`: `needs-image`, `unsupported-if: …`, `if: unknown locally (…)`, `unsupported-runs-on: …`,
+    /// `unsupported-yaml`, …
     pub reason: Option<String>,
     pub services: Vec<Service>,
     /// planned for `Docker` and `Native` legs only
@@ -116,11 +118,23 @@ impl Leg {
 pub const NATIVE_WS: &str = "/__lkc_native_ws__";
 
 /// The context of a pull request build of `sha`: what `github.*`, `runner.*` and `secrets.*` read in a leg. `plan` adds
-/// `vars.*`.
+/// `vars.*`. Of `github.event.pull_request`, what a push here opens: a PR from this repo (not a fork) at `sha`, its
+/// `head.ref` the branch when known, its repos' `full_name` the repository when known.
 pub fn pr_ctx(sha: &str, repository: &str, head_ref: &str, secrets: Map<String, Value>) -> Ctx {
     let obj = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect::<Map<String, Value>>();
+    let base = "main";
+    let mut github = obj(&[("sha", sha), ("ref", "refs/pull/0/merge"), ("event_name", "pull_request"), ("workspace", "/work"), ("repository", repository), ("head_ref", head_ref), ("base_ref", base)]);
+    let mut pr = json!({"head": {"sha": sha, "repo": {"fork": false}}, "base": {"ref": base}});
+    if !repository.is_empty() {
+        pr["head"]["repo"]["full_name"] = repository.into();
+        pr["base"]["repo"] = json!({"full_name": repository});
+    }
+    if !head_ref.is_empty() {
+        pr["head"]["ref"] = head_ref.into();
+    }
+    github.insert("event".into(), json!({"pull_request": pr}));
     Ctx {
-        github: obj(&[("sha", sha), ("ref", "refs/pull/0/merge"), ("event_name", "pull_request"), ("workspace", "/work"), ("repository", repository), ("head_ref", head_ref), ("base_ref", "main")]),
+        github,
         runner: obj(&[("os", "Linux"), ("arch", "ARM64")]),
         secrets,
         ..Ctx::default()
@@ -249,9 +263,18 @@ fn ex<T>(r: Result<T, String>) -> Result<T, String> {
     r.map_err(|e| format!("unsupported-expression: {e}"))
 }
 
-/// An `if:` value: with or without `${{ }}`. Missing secrets and vars are noted in `warn`.
+/// An `if:` value: with or without `${{ }}`. `Err` is the reason to report: `unsupported-if: …` for what lkc can't
+/// evaluate, `if: unknown locally (…)` for a false that rests on what this host lacks (a secret, a `github.event`
+/// field), which GitHub may find true. Missing secrets and vars are noted in `warn`.
+// ponytail: a true that rests on them runs, though GitHub may find it false (`secrets.X == ''`); rare, and it can only
+// run more than GitHub does
 fn cond(s: &str, cx: &Ctx, warn: &mut Vec<String>) -> Result<bool, String> {
-    expr::eval_warn(expr::wrapped(s).unwrap_or(s), cx, warn).map(|v| expr::truthy(&v))
+    let mut unknown = vec![];
+    let v = expr::eval_known(expr::wrapped(s).unwrap_or(s), cx, warn, &mut unknown).map_err(|e| format!("unsupported-if: {e}"))?;
+    match expr::truthy(&v) {
+        false if !unknown.is_empty() => Err(format!("if: unknown locally ({})", unknown.join("; "))),
+        t => Ok(t),
+    }
 }
 
 /// `raw` (an `env:` map) on top of `base`; each value may use `${{ }}` over the env visible at its level, which is `base`.
@@ -459,12 +482,8 @@ struct Scope<'a> {
 
 /// `Err` is the reason to report; `tools` collects the images the step's setup action implies, `setup` its `Step::setup`.
 fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, warn: &mut Vec<String>, setup: &mut Option<(String, Option<String>)>) -> Result<StepKind, String> {
-    if let Some(c) = s["if"].as_str() {
-        match cond(c, cx, warn) {
-            Ok(true) => {}
-            Ok(false) => return Ok(StepKind::Noop),
-            Err(e) => return Err(format!("unsupported-if: {e}")),
-        }
+    if s["if"].as_str().map(|c| cond(c, cx, warn)).transpose()? == Some(false) {
+        return Ok(StepKind::Noop);
     }
     if let Some(u) = s["uses"].as_str() {
         tools.extend(toolchain(u, &s["with"], cx));
@@ -531,16 +550,23 @@ impl Planner<'_> {
         base.timeout_min = job["timeout-minutes"].as_str().and_then(|t| t.trim().parse().ok()).unwrap_or(15);
         base.runs_on = job["runs-on"].as_str().unwrap_or("").to_string();
         let mut warn = vec![]; // what the job's `if:` read empty, carried by its run steps
-        if let Some(c) = job["if"].as_str() {
-            match cond(c, self.ctx, &mut warn) {
-                Ok(true) => {}
-                Ok(false) => return vec![],
-                Err(e) => return vec![base.not_run(format!("unsupported-if: {e}"))],
-            }
-        }
+        let unknown = match job["if"].as_str().map(|c| cond(c, self.ctx, &mut warn)) {
+            None | Some(Ok(true)) => None,
+            Some(Ok(false)) => return vec![],
+            Some(Err(r)) if r.starts_with("unsupported-if") => return vec![base.not_run(r)],
+            // GitHub may run it: planned as it would run, steps and warnings kept, but not run here
+            Some(Err(r)) => Some(r),
+        };
         let order = idx.map(|i| matrix_keys(&self.ls, i)).unwrap_or_default();
         match expand(&job["strategy"]["matrix"], &order, self.ctx) {
-            Ok(combos) => combos.into_iter().map(|c| self.leg(base.clone(), job, idx, c, &warn)).collect(),
+            Ok(combos) => combos
+                .into_iter()
+                .map(|c| self.leg(base.clone(), job, idx, c, &warn))
+                .map(|l| match &unknown {
+                    Some(r) if matches!(l.at, Where::Docker | Where::Native) => l.not_run(r.clone()),
+                    _ => l,
+                })
+                .collect(),
             Err(reason) => vec![base.not_run(reason)],
         }
     }
@@ -650,8 +676,10 @@ pub fn legs(workflow: &str, src: &str, dockerfiles: &[String], ctx: &Ctx) -> Vec
     for n in &names {
         let job = &planner.wf["jobs"][n.as_str()];
         // a job that needs a skipped one is skipped (GitHub's implicit `success()`), unless its own `if:` says otherwise
-        // with a status function (`always()`), which lkc can't evaluate: that one is planned, as not-run
-        let skipped = needs_of(job).iter().any(|d| off.contains(&d)) && job["if"].as_str().is_none_or(|c| cond(c, ctx, &mut vec![]).is_ok());
+        // with a status function (`always()`), which lkc can't evaluate: that one is planned, as not-run. Only a job
+        // whose `if:` is false for sure is skipped: one false only here (`if: unknown locally`) is planned, not run.
+        let unsupported = |c: &str| cond(c, ctx, &mut vec![]).is_err_and(|r| r.starts_with("unsupported-if"));
+        let skipped = needs_of(job).iter().any(|d| off.contains(&d)) && !job["if"].as_str().is_some_and(unsupported);
         let legs = if skipped { vec![] } else { planner.job(n, found.iter().find(|(f, _)| f == n).map(|f| f.1)) };
         if legs.is_empty() {
             off.push(n);
@@ -899,11 +927,46 @@ mod tests {
         assert_eq!(w, [vec!["secret JOBTOK was empty"], vec![], vec!["secret JOBTOK was empty"]], "job env reaches every run step");
     }
 
-    /// A step an empty secret turns off is a no-op that says why, as one an empty var turns off does.
+    /// The final review's M4 repro: a job whose `if:` compares a `github.event.pull_request` field lkc fills (a local push
+    /// is a same-repo PR) runs, and so do the jobs that need it.
     #[test]
-    fn a_no_op_step_keeps_the_secret_that_turned_it_off() {
-        let l = plan_of("on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - name: deploy\n        if: secrets.DEPLOY_KEY != ''\n        run: ./deploy\n");
-        assert_eq!((&l[0].steps[0].kind, &l[0].steps[0].warnings), (&StepKind::Noop, &vec!["secret DEPLOY_KEY was empty".to_string()]));
+    fn a_same_repo_pull_request_is_what_github_event_says() {
+        let src = "on: pull_request\njobs:\n  preview:\n    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ${{ github.event.pull_request.head.ref }} ${{ github.event.pull_request.base.ref }} ${{ github.event.pull_request.head.sha }}\n  e2e:\n    needs: preview\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 1\n  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+        let l = plan_of(src);
+        assert_eq!(l.iter().map(|l| (l.job.as_str(), l.at)).collect::<Vec<_>>(), [("preview", Where::Docker), ("e2e", Where::Docker), ("unit", Where::Docker)]);
+        let StepKind::Run { script, .. } = &l[0].steps[0].kind else { panic!("{:?}", l[0].steps[0]) };
+        assert_eq!(script, "echo feature main abc123");
+    }
+
+    /// A false `if:` that rests on what this host lacks (a secret, a `github.event` field) is unknown here, not false: the
+    /// job is not run, keeping its steps and their warnings, and the jobs that need it stay planned (and not run).
+    #[test]
+    fn a_job_if_false_only_here_is_not_run() {
+        let job = |name: &str, extra: &str| format!("  {name}:\n{extra}    runs-on: ubuntu-latest\n    steps:\n      - run: echo {name}\n");
+        let src = ["on: pull_request\njobs:\n".to_string(), job("preview", "    if: secrets.DEPLOY_TOKEN != ''\n"), job("e2e", "    needs: preview\n"), job("label", "    if: github.event.label.name == 'deploy'\n"), job("unit", "")].concat();
+        let l = plan_of(&src);
+        let got: Vec<_> = l.iter().map(|l| (l.job.as_str(), l.at, l.reason.as_deref())).collect();
+        assert_eq!(got, [("preview", Where::NotRun, Some("if: unknown locally (secret DEPLOY_TOKEN missing)")), ("e2e", Where::Docker, None), ("label", Where::NotRun, Some("if: unknown locally (github.event.label.name is null here)")), ("unit", Where::Docker, None)]);
+        assert_eq!(l[0].steps[0].warnings, ["secret DEPLOY_TOKEN was empty"], "the job's warnings are kept");
+        // `DEPLOY_TOKEN=` in the secrets file: empty on GitHub too, so the job and the ones that need it are skipped
+        let mut cx = pr_ctx("abc123", "acme/app", "feature", Map::new());
+        cx.secrets.insert("DEPLOY_TOKEN".into(), json!(""));
+        let l = legs(".github/workflows/ci.yml", &src, &[], &cx);
+        assert_eq!(l.iter().map(|l| l.job.as_str()).collect::<Vec<_>>(), ["label", "unit"], "no preview, no e2e");
+    }
+
+    /// The same at step level: skipped with the reason, not a silent no-op. A missing var stays `''`, as on GitHub, and a
+    /// secret set empty in the secrets file is known-empty, with no warning.
+    #[test]
+    fn a_step_if_false_only_here_is_skipped() {
+        let src = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - name: deploy\n        if: secrets.DEPLOY_KEY != ''\n        run: ./deploy\n      - if: vars.LH_GATE\n        run: lhci\n      - if: secrets.EMPTY != ''\n        run: never\n      - if: github.event_name == 'push' && secrets.NOPE != ''\n        run: never\n";
+        let mut cx = pr_ctx("abc123", "acme/app", "feature", Map::new());
+        cx.secrets.insert("EMPTY".into(), json!(""));
+        let s = legs(".github/workflows/ci.yml", src, &[], &cx).remove(0).steps;
+        assert_eq!((&s[0].kind, &s[0].warnings), (&StepKind::Skip("if: unknown locally (secret DEPLOY_KEY missing)".into()), &vec!["secret DEPLOY_KEY was empty".to_string()]));
+        assert_eq!((&s[1].kind, &s[1].warnings), (&StepKind::Noop, &vec!["var LH_GATE was empty".to_string()]));
+        assert_eq!((&s[2].kind, s[2].warnings.len()), (&StepKind::Noop, 0));
+        assert_eq!(s[3].kind, StepKind::Noop, "false before it reads the secret: false for sure");
     }
 
     #[test]
