@@ -1,0 +1,8 @@
+name: CI
+on: pull_request
+x-steps: &steps
+  - run: echo a
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps: *steps

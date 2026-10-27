@@ -1,0 +1,16 @@
+name: CI
+on: pull_request
+jobs:
+  deploy:
+    needs: [build, lint]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo d
+  lint:
+    runs-on: self-hosted
+    steps:
+      - run: echo l
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo b

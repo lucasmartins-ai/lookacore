@@ -5,6 +5,7 @@ mod context;
 mod contracts;
 mod detect;
 mod diag;
+mod expr;
 mod gate;
 mod impact;
 mod mcp;
@@ -12,6 +13,7 @@ mod probe;
 mod ptbr;
 mod run;
 mod safe;
+mod workflow;
 mod yaml;
 
 use serde::Serialize;

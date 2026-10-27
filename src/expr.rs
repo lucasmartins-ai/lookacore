@@ -1,0 +1,407 @@
+//! The `${{ }}` subset `lkc ci` can evaluate locally: literals, `github`/`env`/`matrix`/`runner`/`secrets`
+//! paths, `== != && || !`, parentheses and `startsWith`/`contains`/`fromJSON`. Everything else is an `Err` that
+//! names the unsupported part, so the caller can leave that job or step out and say why.
+#![allow(dead_code)] // consumed by `lkc ci` (the executor); drop this when it lands
+
+use serde_json::{Map, Value};
+
+#[derive(Debug, Clone, Default)]
+pub struct Ctx {
+    pub github: Map<String, Value>,
+    pub env: Map<String, Value>,
+    pub matrix: Map<String, Value>,
+    pub runner: Map<String, Value>,
+    pub secrets: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Lit(Value),
+    Path(String),
+    Not,
+    Op(Op),
+    Open,
+    Close,
+    Comma,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Op {
+    Or,
+    And,
+    Eq,
+    Ne,
+}
+
+enum Node {
+    Lit(Value),
+    Path(String),
+    Not(Box<Node>),
+    Bin(Op, Box<Node>, Box<Node>),
+    Call(String, Vec<Node>),
+}
+
+fn lex(src: &str) -> Result<Vec<Tok>, String> {
+    let mut out = vec![];
+    let mut it = src.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let two = |a: char, b: char| c == a && src[i + 1..].starts_with(b);
+        match c {
+            _ if c.is_whitespace() => {}
+            '(' => out.push(Tok::Open),
+            ')' => out.push(Tok::Close),
+            ',' => out.push(Tok::Comma),
+            _ if two('&', '&') || two('|', '|') || two('=', '=') || two('!', '=') => {
+                it.next();
+                out.push(Tok::Op(match c {
+                    '&' => Op::And,
+                    '|' => Op::Or,
+                    '=' => Op::Eq,
+                    _ => Op::Ne,
+                }));
+            }
+            '!' => out.push(Tok::Not),
+            '\'' => {
+                let mut s = String::new();
+                loop {
+                    match it.next() {
+                        Some((_, '\'')) if it.peek().is_some_and(|p| p.1 == '\'') => {
+                            it.next();
+                            s.push('\'');
+                        }
+                        Some((_, '\'')) => break,
+                        Some((_, ch)) => s.push(ch),
+                        None => return Err("unterminated string".into()),
+                    }
+                }
+                out.push(Tok::Lit(Value::String(s)));
+            }
+            _ if c.is_ascii_digit() || (c == '-' && src[i + 1..].starts_with(|d: char| d.is_ascii_digit())) => {
+                let mut end = i + 1;
+                while let Some(&(j, d)) = it.peek() {
+                    if !(d.is_ascii_digit() || d == '.') {
+                        break;
+                    }
+                    end = j + 1;
+                    it.next();
+                }
+                out.push(Tok::Lit(serde_json::from_str(&src[i..end]).map_err(|_| format!("number {}", &src[i..end]))?));
+            }
+            _ if c.is_ascii_alphabetic() || c == '_' => {
+                let mut end = i + 1;
+                while let Some(&(j, d)) = it.peek() {
+                    if !(d.is_ascii_alphanumeric() || matches!(d, '_' | '-' | '.')) {
+                        break;
+                    }
+                    end = j + 1;
+                    it.next();
+                }
+                out.push(match &src[i..end] {
+                    "true" => Tok::Lit(Value::Bool(true)),
+                    "false" => Tok::Lit(Value::Bool(false)),
+                    "null" => Tok::Lit(Value::Null),
+                    w => Tok::Path(w.to_string()),
+                });
+            }
+            '<' | '>' => return Err(format!("operator {c}")),
+            _ => return Err(format!("unexpected `{c}`")),
+        }
+    }
+    Ok(out)
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    at: usize,
+}
+
+impl Parser {
+    fn eat(&mut self, t: &Tok) -> bool {
+        let hit = self.toks.get(self.at) == Some(t);
+        self.at += hit as usize;
+        hit
+    }
+
+    // precedence, loosest first: || && (== !=) ! primary
+    fn or(&mut self) -> Result<Node, String> {
+        let mut l = self.and()?;
+        while self.eat(&Tok::Op(Op::Or)) {
+            l = Node::Bin(Op::Or, Box::new(l), Box::new(self.and()?));
+        }
+        Ok(l)
+    }
+
+    fn and(&mut self) -> Result<Node, String> {
+        let mut l = self.eq()?;
+        while self.eat(&Tok::Op(Op::And)) {
+            l = Node::Bin(Op::And, Box::new(l), Box::new(self.eq()?));
+        }
+        Ok(l)
+    }
+
+    fn eq(&mut self) -> Result<Node, String> {
+        let mut l = self.unary()?;
+        loop {
+            let op = if self.eat(&Tok::Op(Op::Eq)) {
+                Op::Eq
+            } else if self.eat(&Tok::Op(Op::Ne)) {
+                Op::Ne
+            } else {
+                return Ok(l);
+            };
+            l = Node::Bin(op, Box::new(l), Box::new(self.unary()?));
+        }
+    }
+
+    fn unary(&mut self) -> Result<Node, String> {
+        if self.eat(&Tok::Not) {
+            return Ok(Node::Not(Box::new(self.unary()?)));
+        }
+        let t = self.toks.get(self.at).cloned().ok_or("unexpected end of expression")?;
+        self.at += 1;
+        match t {
+            Tok::Lit(v) => Ok(Node::Lit(v)),
+            Tok::Path(p) if self.eat(&Tok::Open) => {
+                let mut args = vec![];
+                if !self.eat(&Tok::Close) {
+                    loop {
+                        args.push(self.or()?);
+                        if self.eat(&Tok::Close) {
+                            break;
+                        }
+                        if !self.eat(&Tok::Comma) {
+                            return Err(format!("{p}: expected `,` or `)`"));
+                        }
+                    }
+                }
+                Ok(Node::Call(p, args))
+            }
+            Tok::Path(p) => Ok(Node::Path(p)),
+            Tok::Open => {
+                let e = self.or()?;
+                if self.eat(&Tok::Close) { Ok(e) } else { Err("expected `)`".into()) }
+            }
+            t => Err(format!("unexpected {t:?}")),
+        }
+    }
+}
+
+/// GitHub's truthiness: false, 0, "" and null are falsy; everything else (including `[]` and `"0"`) is truthy.
+pub fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+/// How a value reads inside a string: null is empty, arrays and objects are JSON.
+pub fn text(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    }
+}
+
+fn number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Null => Some(0.0),
+        Value::Bool(b) => Some(*b as u8 as f64),
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) if s.trim().is_empty() => Some(0.0),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// `==` as GitHub does it: strings compare case-insensitively, other mismatched types compare as numbers
+/// (null 0, true 1, "" 0, unparsable NaN), arrays and objects are never equal.
+fn loose_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => x.to_lowercase() == y.to_lowercase(),
+        (Value::Array(_) | Value::Object(_), _) | (_, Value::Array(_) | Value::Object(_)) => false,
+        _ => number(a).zip(number(b)).is_some_and(|(x, y)| x == y),
+    }
+}
+
+fn get_ci<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Value> {
+    m.get(k).or_else(|| m.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v))
+}
+
+/// A context path. An unknown property of a supported context is null, as on GitHub; an unsupported context
+/// (`steps`, `needs`, `inputs`, `vars`, ...) is an error naming the whole path.
+fn path(p: &str, ctx: &Ctx) -> Result<Value, String> {
+    let mut segs = p.split('.');
+    let map = match segs.next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "github" => &ctx.github,
+        "env" => &ctx.env,
+        "matrix" => &ctx.matrix,
+        "runner" => &ctx.runner,
+        "secrets" => &ctx.secrets,
+        _ => return Err(p.to_string()),
+    };
+    let Some(first) = segs.next() else { return Ok(Value::Object(map.clone())) };
+    let mut cur = get_ci(map, first);
+    for s in segs {
+        cur = cur.and_then(Value::as_object).and_then(|m| get_ci(m, s));
+    }
+    Ok(cur.cloned().unwrap_or(Value::Null))
+}
+
+fn call(name: &str, args: &[Node], ctx: &Ctx) -> Result<Value, String> {
+    let f = name.to_ascii_lowercase();
+    let want = match f.as_str() {
+        "startswith" | "contains" => 2,
+        "fromjson" => 1,
+        _ => return Err(name.to_string()),
+    };
+    if args.len() != want {
+        return Err(format!("{name}: takes {want} argument(s)"));
+    }
+    let a = args.iter().map(|n| ev(n, ctx)).collect::<Result<Vec<_>, _>>()?;
+    Ok(match f.as_str() {
+        "startswith" => Value::Bool(text(&a[0]).to_lowercase().starts_with(&text(&a[1]).to_lowercase())),
+        "contains" => Value::Bool(match &a[0] {
+            Value::Array(xs) => xs.iter().any(|x| loose_eq(x, &a[1])),
+            s => text(s).to_lowercase().contains(&text(&a[1]).to_lowercase()),
+        }),
+        _ => serde_json::from_str(&text(&a[0])).map_err(|e| format!("fromJSON: {e}"))?,
+    })
+}
+
+fn ev(n: &Node, ctx: &Ctx) -> Result<Value, String> {
+    Ok(match n {
+        Node::Lit(v) => v.clone(),
+        Node::Path(p) => path(p, ctx)?,
+        Node::Not(x) => Value::Bool(!truthy(&ev(x, ctx)?)),
+        // like GitHub's, `&&` and `||` yield an operand, and the right side is not evaluated when unreached
+        Node::Bin(Op::And, a, b) => {
+            let l = ev(a, ctx)?;
+            if truthy(&l) { ev(b, ctx)? } else { l }
+        }
+        Node::Bin(Op::Or, a, b) => {
+            let l = ev(a, ctx)?;
+            if truthy(&l) { l } else { ev(b, ctx)? }
+        }
+        Node::Bin(op, a, b) => Value::Bool(loose_eq(&ev(a, ctx)?, &ev(b, ctx)?) == (*op == Op::Eq)),
+        Node::Call(f, args) => call(f, args, ctx)?,
+    })
+}
+
+pub fn eval(src: &str, ctx: &Ctx) -> Result<Value, String> {
+    let mut p = Parser { toks: lex(src)?, at: 0 };
+    let node = p.or()?;
+    match p.toks.get(p.at) {
+        None => ev(&node, ctx),
+        Some(t) => Err(format!("unexpected {t:?}")),
+    }
+}
+
+/// `before ${{ expr }} after` as (before, expr, after); the closing `}}` is the first one outside a string.
+fn split_expr(s: &str) -> Result<Option<(&str, &str, &str)>, String> {
+    let Some(a) = s.find("${{") else { return Ok(None) };
+    let body = &s[a + 3..];
+    let mut quoted = false;
+    for (i, c) in body.char_indices() {
+        match c {
+            '\'' => quoted = !quoted,
+            '}' if !quoted && body[i..].starts_with("}}") => return Ok(Some((&s[..a], &body[..i], &body[i + 2..]))),
+            _ => {}
+        }
+    }
+    Err("unterminated ${{".into())
+}
+
+/// The expression of a string that is nothing but one `${{ … }}`.
+pub fn wrapped(s: &str) -> Option<&str> {
+    match split_expr(s.trim()) {
+        Ok(Some(("", e, ""))) => Some(e),
+        _ => None,
+    }
+}
+
+/// Replaces every `${{ … }}` in `s` with its value.
+pub fn interpolate(s: &str, ctx: &Ctx) -> Result<String, String> {
+    let (mut out, mut rest) = (String::new(), s);
+    while let Some((pre, e, post)) = split_expr(rest)? {
+        out += pre;
+        out += &text(&eval(e, ctx)?);
+        rest = post;
+    }
+    Ok(out + rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ctx() -> Ctx {
+        let mut c = Ctx::default();
+        c.github.insert("ref".into(), json!("refs/pull/0/merge"));
+        c.github.insert("event_name".into(), json!("pull_request"));
+        c.matrix.insert("os".into(), json!("ubuntu-latest"));
+        c.secrets.insert("TOKEN".into(), json!("s3"));
+        c
+    }
+
+    #[test]
+    fn and_or_return_operands() {
+        let v = eval("startsWith(github.ref, 'refs/tags/') && 'a' || 'b'", &ctx()).unwrap();
+        assert_eq!(v, json!("b"));
+        assert_eq!(eval("github.event_name && 'a'", &ctx()).unwrap(), json!("a"));
+        assert_eq!(eval("matrix.nope || 'fallback'", &ctx()).unwrap(), json!("fallback"));
+    }
+
+    #[test]
+    fn from_json_gives_an_array() {
+        assert_eq!(eval("fromJSON('[1,2]')", &ctx()).unwrap(), json!([1, 2]));
+        assert!(eval("fromJSON('[')", &ctx()).unwrap_err().contains("fromJSON"));
+    }
+
+    #[test]
+    fn interpolate_replaces_every_expression() {
+        assert_eq!(interpolate("x-${{ matrix.os }}", &ctx()).unwrap(), "x-ubuntu-latest");
+        assert_eq!(interpolate("${{ secrets.TOKEN }}/${{ secrets.MISSING }}|${{ '}}' }}", &ctx()).unwrap(), "s3/|}}");
+        assert_eq!(interpolate("plain", &ctx()).unwrap(), "plain");
+        assert!(interpolate("${{ matrix.os", &ctx()).is_err());
+    }
+
+    #[test]
+    fn unsupported_parts_are_named() {
+        assert!(eval("toJSON(x)", &ctx()).unwrap_err().contains("toJSON"));
+        assert_eq!(eval("hashFiles('x') != ''", &ctx()).unwrap_err(), "hashFiles");
+        for p in ["steps.a.outputs.b", "needs.a.result", "inputs.x", "vars.y", "job.status", "strategy.job-index"] {
+            assert_eq!(eval(p, &ctx()).unwrap_err(), p);
+        }
+        assert!(eval("1 < 2", &ctx()).unwrap_err().contains('<'));
+    }
+
+    #[test]
+    fn unreached_operands_are_not_evaluated() {
+        assert_eq!(eval("true || steps.a.outputs.b", &ctx()).unwrap(), json!(true));
+        assert_eq!(eval("false && steps.a.outputs.b", &ctx()).unwrap(), json!(false));
+    }
+
+    #[test]
+    fn comparison_follows_github_coercion() {
+        let c = ctx();
+        assert_eq!(eval("github.EVENT_NAME == 'Pull_Request'", &c).unwrap(), json!(true));
+        assert_eq!(eval("github.event.repository.private == ''", &c).unwrap(), json!(true)); // null == '' (both 0)
+        assert_eq!(eval("!github.event.repository.private", &c).unwrap(), json!(true));
+        assert_eq!(eval("'22' == 22", &c).unwrap(), json!(true));
+        assert_eq!(eval("(matrix.os != 'macos-latest') && !(1 == 2)", &c).unwrap(), json!(true));
+        assert_eq!(eval("contains(fromJSON('[\"a\",\"b\"]'), 'b')", &c).unwrap(), json!(true));
+        assert_eq!(eval("contains(github.ref, 'PULL')", &c).unwrap(), json!(true));
+    }
+
+    #[test]
+    fn truthiness() {
+        for (v, t) in [(json!(null), false), (json!(false), false), (json!(0), false), (json!(""), false), (json!("0"), true), (json!([]), true), (json!("x"), true)] {
+            assert_eq!(truthy(&v), t, "{v}");
+        }
+    }
+}

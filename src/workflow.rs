@@ -1,0 +1,808 @@
+//! The planning layer of `lkc ci`: from a workflow's text at a commit, which legs exist (a job, or one entry
+//! of its matrix), where each runs, which image it uses and what each of its steps does. Pure apart from
+//! `plan`, which reads git; nothing here runs a step. The executor consumes the `Leg`s.
+#![allow(dead_code)] // consumed by `lkc ci` (the executor); drop this when it lands
+
+use crate::expr::{self, Ctx};
+use crate::yaml;
+use regex::Regex;
+use serde_json::{Map, Value};
+use std::path::Path;
+use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Where {
+    Docker,
+    Native,
+    GithubOnly,
+    NotRun,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StepKind {
+    /// `env` is the whole environment of the step: workflow, then job, then step.
+    Run { script: String, shell: String, wd: Option<String>, env: Map<String, Value> },
+    /// Covered by the workspace, the image or the caches (checkout, setup-*, cache, artifacts), or its `if:` is false.
+    Noop,
+    /// Left out, with the reason to report: `unsupported-uses: x/y@v1`, `unsupported-expression: …`, `unsupported-if: …`.
+    Skip(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub name: String,
+    pub line: usize,
+    pub kind: StepKind,
+    pub continue_on_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Service {
+    pub name: String,
+    pub image: String,
+    pub env: Map<String, Value>,
+    /// the `--health-cmd` of the service's `options`
+    pub health: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Leg {
+    /// `<job>[-<matrix values joined by ->]`, verbatim: the executor must not trust it as a path component
+    pub id: String,
+    pub workflow: String,
+    pub job: String,
+    pub job_line: usize,
+    pub matrix: Map<String, Value>,
+    pub runs_on: String,
+    pub at: Where,
+    pub image: Option<String>,
+    /// `.looka/ci/<job>.Dockerfile`, which replaces `image` when the repo commits one
+    pub dockerfile: Option<String>,
+    /// why the leg is `NotRun`: `needs-image`, `unsupported-if: …`, `unsupported-runs-on: …`, `unsupported-yaml`, …
+    pub reason: Option<String>,
+    pub services: Vec<Service>,
+    /// planned for `Docker` and `Native` legs only
+    pub steps: Vec<Step>,
+    pub timeout_min: u64,
+    /// names of the jobs this one needs, as written; every leg comes after all legs of those jobs
+    pub needs: Vec<String>,
+}
+
+impl Leg {
+    fn new(workflow: &str, job: &str, job_line: usize) -> Leg {
+        Leg {
+            id: job.into(),
+            workflow: workflow.into(),
+            job: job.into(),
+            job_line,
+            matrix: Map::new(),
+            runs_on: String::new(),
+            at: Where::NotRun,
+            image: None,
+            dockerfile: None,
+            reason: None,
+            services: vec![],
+            steps: vec![],
+            timeout_min: 15,
+            needs: vec![],
+        }
+    }
+
+    fn not_run(mut self, reason: impl Into<String>) -> Leg {
+        self.at = Where::NotRun;
+        self.reason = Some(reason.into());
+        self
+    }
+}
+
+/// The context of a pull request build of `sha`: what `github.*`, `runner.*` and `secrets.*` read in a leg.
+pub fn pr_ctx(sha: &str, repository: &str, head_ref: &str, secrets: Map<String, Value>) -> Ctx {
+    let obj = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect::<Map<String, Value>>();
+    Ctx {
+        github: obj(&[("sha", sha), ("ref", "refs/pull/0/merge"), ("event_name", "pull_request"), ("workspace", "/work"), ("repository", repository), ("head_ref", head_ref), ("base_ref", "main")]),
+        runner: obj(&[("os", "Linux"), ("arch", "ARM64")]),
+        secrets,
+        ..Ctx::default()
+    }
+}
+
+// ---- where things are in the source: yaml::parse keeps no line numbers ----
+
+struct Ln<'a> {
+    no: usize, // 1-based
+    ind: usize,
+    text: &'a str,
+}
+
+/// The non-blank, non-comment lines.
+fn scan(src: &str) -> Vec<Ln<'_>> {
+    src.lines()
+        .enumerate()
+        .filter_map(|(i, raw)| {
+            let text = raw.trim_start();
+            (!text.is_empty() && !text.starts_with('#')).then(|| Ln { no: i + 1, ind: raw.len() - text.len(), text })
+        })
+        .collect()
+}
+
+fn is_item(t: &str) -> bool {
+    t == "-" || t.starts_with("- ")
+}
+
+/// `name` of a `name:` or `name: value` line.
+fn key_of(t: &str) -> Option<&str> {
+    if let Some(q) = t.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        let end = t[1..].find(q)? + 1;
+        return t[end + 1..].starts_with(':').then(|| &t[1..end]);
+    }
+    let at = t.find(": ").or_else(|| t.strip_suffix(':').map(str::len))?;
+    Some(&t[..at])
+}
+
+/// The lines nested under line `at`: deeper ones, and `- ` items at its own indentation (GitHub style lists).
+fn body(ls: &[Ln], at: usize) -> (usize, usize) {
+    let ind = ls[at].ind;
+    let end = (at + 1..ls.len()).find(|&j| ls[j].ind < ind || (ls[j].ind == ind && !is_item(ls[j].text)));
+    (at + 1, end.unwrap_or(ls.len()))
+}
+
+/// The lines of a range at the indentation of its first line.
+fn kids(ls: &[Ln], (lo, hi): (usize, usize)) -> Vec<usize> {
+    match ls.get(lo).filter(|_| lo < hi) {
+        Some(first) => (lo..hi).filter(|&j| ls[j].ind == first.ind).collect(),
+        None => vec![],
+    }
+}
+
+fn child(ls: &[Ln], range: (usize, usize), key: &str) -> Option<usize> {
+    kids(ls, range).into_iter().find(|&j| key_of(ls[j].text) == Some(key))
+}
+
+/// Jobs in source order, as (name, index into `ls`).
+fn jobs_at(ls: &[Ln]) -> Vec<(String, usize)> {
+    let Some(j) = child(ls, (0, ls.len()), "jobs") else { return vec![] };
+    kids(ls, body(ls, j)).into_iter().filter_map(|k| key_of(ls[k].text).map(|n| (n.to_string(), k))).collect()
+}
+
+fn steps_at(ls: &[Ln], job: usize) -> Vec<usize> {
+    let Some(s) = child(ls, body(ls, job), "steps") else { return vec![] };
+    kids(ls, body(ls, s)).into_iter().filter(|&k| is_item(ls[k].text)).map(|k| ls[k].no).collect()
+}
+
+fn matrix_keys(ls: &[Ln], job: usize) -> Vec<String> {
+    let Some(st) = child(ls, body(ls, job), "strategy") else { return vec![] };
+    let Some(m) = child(ls, body(ls, st), "matrix") else { return vec![] };
+    kids(ls, body(ls, m)).into_iter().filter_map(|k| key_of(ls[k].text).map(str::to_string)).collect()
+}
+
+/// The 1-based line of every `- ` step of `job` (`<job>:` one level under `jobs:`, then `steps:` in it).
+pub fn step_lines(src: &str, job: &str) -> Vec<usize> {
+    let ls = scan(src);
+    jobs_at(&ls).into_iter().find(|(n, _)| n == job).map_or(vec![], |(_, i)| steps_at(&ls, i))
+}
+
+// ---- planning ----
+
+fn triggers_pr(on: &Value) -> bool {
+    match on {
+        Value::String(s) => s == "pull_request",
+        Value::Array(a) => a.iter().any(|v| v == "pull_request"),
+        Value::Object(m) => m.contains_key("pull_request"),
+        _ => false,
+    }
+}
+
+/// Anchors, aliases and merge keys: `yaml::parse` does not resolve them and would misread the file silently.
+fn has_anchors(src: &str) -> bool {
+    let re = Regex::new(r"(?:^|[:,\[{-])[ \t]*(?:[&*][A-Za-z0-9_-]+|<<:)").unwrap();
+    src.lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| re.is_match(l))
+}
+
+fn needs_of(job: &Value) -> Vec<String> {
+    match &job["needs"] {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        _ => vec![],
+    }
+}
+
+/// Source order, except that a job comes after every job it needs (a cycle just keeps source order).
+fn in_needs_order(mut rest: Vec<String>, jobs: &Value) -> Vec<String> {
+    let mut done: Vec<String> = vec![];
+    while !rest.is_empty() {
+        let ready = rest.iter().position(|n| needs_of(&jobs[n.as_str()]).iter().all(|d| done.contains(d) || !rest.contains(d)));
+        done.push(rest.remove(ready.unwrap_or(0)));
+    }
+    done
+}
+
+fn ex<T>(r: Result<T, String>) -> Result<T, String> {
+    r.map_err(|e| format!("unsupported-expression: {e}"))
+}
+
+/// An `if:` value: with or without `${{ }}`.
+fn cond(s: &str, cx: &Ctx) -> Result<bool, String> {
+    expr::eval(expr::wrapped(s).unwrap_or(s), cx).map(|v| expr::truthy(&v))
+}
+
+/// `raw` (an `env:` map) on top of `base`; each value may use `${{ }}` over the env visible at its level, which is `base`.
+fn env_of(raw: &Value, base: &Map<String, Value>, cx: &Ctx) -> Result<Map<String, Value>, String> {
+    let mut at = cx.clone();
+    at.env = base.clone();
+    let mut out = base.clone();
+    for (k, v) in raw.as_object().into_iter().flatten() {
+        out.insert(k.clone(), Value::String(ex(expr::interpolate(&expr::text(v), &at))?));
+    }
+    Ok(out)
+}
+
+/// A matrix value, which may itself be an expression (`os: ${{ fromJSON(...) }}`).
+fn resolve(v: &Value, cx: &Ctx) -> Result<Value, String> {
+    let Some(s) = v.as_str() else { return Ok(v.clone()) };
+    ex(match expr::wrapped(s) {
+        Some(e) => expr::eval(e, cx),
+        None => expr::interpolate(s, cx).map(Value::String),
+    })
+}
+
+type Combo = Vec<(String, Value)>;
+
+/// `strategy.matrix` as GitHub expands it: the product of its lists, minus `exclude` (partial matches), then each
+/// `include` added to every original entry it does not contradict, or, if it fits none, as an entry of its own.
+/// `order` is the source order of the matrix keys, so ids read like GitHub's job names.
+fn expand(m: &Value, order: &[String], cx: &Ctx) -> Result<Vec<Combo>, String> {
+    let m = resolve(m, cx)?;
+    let obj = match &m {
+        Value::Null => return Ok(vec![vec![]]),
+        Value::Object(o) => o,
+        _ => return Err("unsupported-matrix: not a map".into()),
+    };
+    let mut keys: Vec<&String> = order.iter().filter(|k| obj.contains_key(*k)).collect();
+    keys.extend(obj.keys().filter(|k| !order.contains(k)));
+    let mut dims: Vec<(String, Vec<Value>)> = vec![];
+    let (mut include, mut exclude) = (vec![], vec![]);
+    for k in keys {
+        let Value::Array(items) = resolve(&obj[k.as_str()], cx)? else { return Err(format!("unsupported-matrix: {k} is not a list")) };
+        match k.as_str() {
+            "include" => include = items,
+            "exclude" => exclude = items,
+            _ => dims.push((k.clone(), items)),
+        }
+    }
+    let mut combos: Vec<Combo> = if dims.is_empty() { vec![] } else { vec![vec![]] };
+    for (k, vals) in &dims {
+        combos = combos.iter().flat_map(|c| vals.iter().map(move |v| c.iter().cloned().chain([(k.clone(), v.clone())]).collect())).collect();
+    }
+    let same = |a: &Value, b: &Value| expr::text(a) == expr::text(b);
+    let at = |c: &Combo, k: &str| c.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    combos.retain(|c| !exclude.iter().filter_map(Value::as_object).any(|e| e.iter().all(|(k, v)| at(c, k).is_some_and(|cv| same(&cv, v)))));
+    let original = combos.len();
+    for inc in include.iter().filter_map(Value::as_object) {
+        let fits = |c: &Combo| inc.iter().filter(|(k, _)| dims.iter().any(|d| &d.0 == *k)).all(|(k, v)| at(c, k).is_some_and(|cv| same(&cv, v)));
+        let mut hit = false;
+        for c in combos[..original].iter_mut().filter(|c| fits(c)) {
+            hit = true;
+            for (k, v) in inc.iter().filter(|(k, _)| !dims.iter().any(|d| &d.0 == *k)) {
+                match c.iter_mut().find(|(n, _)| n == k) {
+                    Some(slot) => slot.1 = v.clone(), // added values can be overwritten, original ones cannot
+                    None => c.push((k.clone(), v.clone())),
+                }
+            }
+        }
+        if !hit {
+            combos.push(inc.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        }
+    }
+    Ok(combos)
+}
+
+/// The `runs-on` of one leg; `Err` is the reason to report.
+fn runs_on(job: &Value, cx: &Ctx) -> Result<String, String> {
+    match &job["runs-on"] {
+        Value::String(s) => ex(expr::interpolate(s, cx)),
+        Value::Array(a) if a.len() == 1 => ex(expr::interpolate(&expr::text(&a[0]), cx)),
+        Value::Null => Err(match job["uses"].as_str() {
+            Some(u) => format!("unsupported-uses: {u}"), // a reusable workflow
+            None => "unsupported-runs-on: none".into(),
+        }),
+        other => Err(format!("unsupported-runs-on: {}", expr::text(other))),
+    }
+}
+
+fn health(options: &str) -> Option<String> {
+    let rest = &options[options.find("--health-cmd")? + "--health-cmd".len()..];
+    let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    match rest.chars().next()? {
+        q @ ('"' | '\'') => rest[1..].split(q).next().map(str::to_string),
+        _ => rest.split_whitespace().next().map(str::to_string),
+    }
+}
+
+fn services(job: &Value, cx: &Ctx) -> Result<Vec<Service>, String> {
+    job["services"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, s)| {
+            Ok(Service {
+                name: name.clone(),
+                image: ex(expr::interpolate(&expr::text(&s["image"]), cx))?,
+                env: env_of(&s["env"], &Map::new(), cx)?,
+                health: health(&expr::text(&s["options"])),
+            })
+        })
+        .collect()
+}
+
+/// GitHub's command line for a `shell:` value; unset is `bash -e {0}`, an explicit `bash` adds pipefail.
+fn shell_cmd(s: Option<&str>) -> String {
+    match s.map(str::trim) {
+        None | Some("") => "bash -e {0}".into(),
+        Some("bash") => "bash --noprofile --norc -eo pipefail {0}".into(),
+        Some("sh") => "sh -e {0}".into(),
+        Some("python") => "python {0}".into(),
+        Some("pwsh") => "pwsh -command \". '{0}'\"".into(),
+        Some(c) if c.contains("{0}") => c.into(),
+        Some(c) => format!("{c} {{0}}"),
+    }
+}
+
+/// Steps that do nothing here because the workspace, the image and the caches already cover them.
+fn is_noop(uses: &str) -> bool {
+    let name = uses.split('@').next().unwrap_or("").to_ascii_lowercase();
+    let family = ["actions/checkout", "actions/cache", "actions/upload-artifact", "actions/download-artifact", "dtolnay/rust-toolchain", "actions-rs/toolchain"];
+    name.starts_with("actions/setup-") || family.iter().any(|f| name == *f || name.strip_prefix(f).is_some_and(|r| r.starts_with('/')))
+}
+
+/// `repo:<version>-bookworm` for a setup action's version; `None` when it can't be mapped to an image tag.
+fn image_for(repo: &str, v: &str) -> Option<String> {
+    let v = v.trim().trim_start_matches('v');
+    let num = v.strip_suffix(".x").or_else(|| v.strip_suffix(".*")).unwrap_or(v);
+    if !num.is_empty() && num.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        return Some(format!("{repo}:{num}-bookworm"));
+    }
+    match (repo, v) {
+        ("node", "lts/*" | "lts") => Some("node:lts-bookworm".into()),
+        ("rust", "stable") => Some("rust:bookworm".into()),
+        _ => None,
+    }
+}
+
+/// What a setup action implies for the image: `Some(Some(image))`, `Some(None)` when it implies one we can't
+/// name (an unknown `setup-*`, a version we can't map), `None` for any other step.
+fn toolchain(uses: &str, with: &Value, cx: &Ctx) -> Option<Option<String>> {
+    let (name, git_ref) = uses.split_once('@').unwrap_or((uses, ""));
+    let name = name.to_ascii_lowercase();
+    let (repo, key) = match name.as_str() {
+        "actions/setup-node" => ("node", "node-version"),
+        "actions/setup-python" => ("python", "python-version"),
+        "actions/setup-go" => ("golang", "go-version"),
+        "dtolnay/rust-toolchain" | "actions-rs/toolchain" => ("rust", "toolchain"),
+        n if n.starts_with("actions/setup-") => return Some(None),
+        _ => return None,
+    };
+    let version = match with[key].as_str() {
+        Some(v) => expr::interpolate(v, cx).ok(),
+        None if name == "dtolnay/rust-toolchain" => Some(git_ref.to_string()), // its toolchain is its ref: `@stable`, `@1.80`
+        None => None,
+    };
+    Some(version.and_then(|v| image_for(repo, &v)))
+}
+
+/// What a step sees besides itself: the env of the workflow and job, and their `defaults.run`.
+struct Scope<'a> {
+    cx: &'a Ctx,
+    env: &'a Map<String, Value>,
+    shell: Option<&'a str>,
+    wd: Option<&'a str>,
+}
+
+/// `Err` is the reason to report; `tools` collects the images the step's setup action implies.
+fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>) -> Result<StepKind, String> {
+    if let Some(c) = s["if"].as_str() {
+        match cond(c, cx) {
+            Ok(true) => {}
+            Ok(false) => return Ok(StepKind::Noop),
+            Err(e) => return Err(format!("unsupported-if: {e}")),
+        }
+    }
+    if let Some(u) = s["uses"].as_str() {
+        tools.extend(toolchain(u, &s["with"], cx));
+        return if is_noop(u) { Ok(StepKind::Noop) } else { Err(format!("unsupported-uses: {u}")) };
+    }
+    let Some(run) = s["run"].as_str() else { return Err("unsupported-step: neither run nor uses".into()) };
+    let env = env_of(&s["env"], sc.env, cx)?;
+    let mut cx = cx.clone();
+    cx.env = env.clone();
+    let script = ex(expr::interpolate(run, &cx))?;
+    let wd = match s["working-directory"].as_str().or(sc.wd) {
+        Some(w) => Some(ex(expr::interpolate(w, &cx))?),
+        None => None,
+    };
+    Ok(StepKind::Run { script, shell: shell_cmd(s["shell"].as_str().or(sc.shell)), wd, env })
+}
+
+fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<String>>) -> Step {
+    let mut cx = sc.cx.clone();
+    cx.env = sc.env.clone();
+    let shown = |t: &str| expr::interpolate(t, &cx).unwrap_or_else(|_| t.to_string());
+    let name = s["name"]
+        .as_str()
+        .map(shown)
+        .or_else(|| s["run"].as_str().map(|r| r.lines().next().unwrap_or("").trim().to_string()))
+        .or_else(|| s["uses"].as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("step {}", i + 1));
+    let continue_on_error = s["continue-on-error"].as_str().is_some_and(|c| shown(c) == "true");
+    let kind = step_kind(s, sc, &cx, tools).unwrap_or_else(StepKind::Skip);
+    Step { name, line, kind, continue_on_error }
+}
+
+struct Planner<'a> {
+    workflow: &'a str,
+    wf: Value,
+    ls: Vec<Ln<'a>>,
+    dockerfiles: &'a [String],
+    ctx: &'a Ctx,
+}
+
+impl Planner<'_> {
+    /// The legs of one job: none when its `if:` is false, one `NotRun` leg when its `if:` or matrix can't be evaluated.
+    fn job(&self, name: &str, idx: Option<usize>) -> Vec<Leg> {
+        let job = &self.wf["jobs"][name];
+        let mut base = Leg::new(self.workflow, name, idx.map_or(0, |i| self.ls[i].no));
+        if !job.is_object() {
+            return vec![base.not_run("unsupported-yaml")];
+        }
+        base.needs = needs_of(job);
+        base.timeout_min = job["timeout-minutes"].as_str().and_then(|t| t.trim().parse().ok()).unwrap_or(15);
+        base.runs_on = job["runs-on"].as_str().unwrap_or("").to_string();
+        if let Some(c) = job["if"].as_str() {
+            match cond(c, self.ctx) {
+                Ok(true) => {}
+                Ok(false) => return vec![],
+                Err(e) => return vec![base.not_run(format!("unsupported-if: {e}"))],
+            }
+        }
+        let order = idx.map(|i| matrix_keys(&self.ls, i)).unwrap_or_default();
+        match expand(&job["strategy"]["matrix"], &order, self.ctx) {
+            Ok(combos) => combos.into_iter().map(|c| self.leg(base.clone(), job, idx, c)).collect(),
+            Err(reason) => vec![base.not_run(reason)],
+        }
+    }
+
+    fn leg(&self, mut leg: Leg, job: &Value, idx: Option<usize>, combo: Combo) -> Leg {
+        leg.id = combo.iter().fold(leg.job.clone(), |id, (_, v)| format!("{id}-{}", expr::text(v)));
+        leg.matrix = combo.into_iter().collect();
+        let mut cx = self.ctx.clone();
+        cx.matrix = leg.matrix.clone();
+        leg.runs_on = match runs_on(job, &cx) {
+            Ok(r) => r,
+            Err(reason) => return leg.not_run(reason),
+        };
+        let lower = leg.runs_on.to_ascii_lowercase();
+        let (at, os) = if lower.starts_with("ubuntu-") {
+            (Where::Docker, "Linux")
+        } else if lower.starts_with("macos-") {
+            (Where::Native, "macOS")
+        } else if lower.starts_with("windows-") {
+            (Where::GithubOnly, "Windows")
+        } else {
+            let reason = format!("unsupported-runs-on: {}", leg.runs_on);
+            return leg.not_run(reason);
+        };
+        leg.at = at;
+        cx.runner.insert("os".into(), os.into());
+        if at != Where::GithubOnly {
+            if let Err(reason) = self.plan_steps(&mut leg, job, idx, &cx) {
+                leg.services.clear();
+                leg.steps.clear();
+                return leg.not_run(reason);
+            }
+        }
+        leg
+    }
+
+    /// Env, services, steps and (for Docker) the image of one leg. `Err` is the reason the whole leg is left out.
+    fn plan_steps(&self, leg: &mut Leg, job: &Value, idx: Option<usize>, cx: &Ctx) -> Result<(), String> {
+        let wf_env = env_of(&self.wf["env"], &Map::new(), cx)?;
+        let env = env_of(&job["env"], &wf_env, cx)?;
+        let docker = leg.at == Where::Docker;
+        let services = if docker { services(job, cx)? } else { vec![] };
+        let dflt = |k: &str| job["defaults"]["run"][k].as_str().or_else(|| self.wf["defaults"]["run"][k].as_str());
+        let sc = Scope { cx, env: &env, shell: dflt("shell"), wd: dflt("working-directory") };
+        let lines = idx.map(|i| steps_at(&self.ls, i)).unwrap_or_default();
+        let (mut tools, job_line) = (vec![], leg.job_line);
+        let steps = job["steps"].as_array().into_iter().flatten().enumerate().map(|(i, s)| step(s, i, lines.get(i).copied().unwrap_or(job_line), &sc, &mut tools)).collect();
+        leg.services = services;
+        leg.steps = steps;
+        if !docker {
+            return Ok(());
+        }
+        if self.dockerfiles.contains(&leg.job) {
+            leg.dockerfile = Some(format!(".looka/ci/{}.Dockerfile", leg.job));
+            return Ok(());
+        }
+        tools.sort();
+        tools.dedup();
+        // a `container:` job runs in an image of its own, which we don't map either
+        let image = match tools.as_slice() {
+            _ if !job["container"].is_null() => None,
+            [] => Some("buildpack-deps:bookworm".to_string()),
+            [one] => one.clone(),
+            _ => None,
+        };
+        match image {
+            Some(i) => leg.image = Some(i),
+            None => {
+                leg.at = Where::NotRun;
+                leg.reason = Some("needs-image".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The legs of one workflow as a pull request runs it, jobs in `needs:` order. `workflow` is the file's path;
+/// `dockerfiles` names the jobs that have a `.looka/ci/<job>.Dockerfile` at the rev.
+pub fn legs(workflow: &str, src: &str, dockerfiles: &[String], ctx: &Ctx) -> Vec<Leg> {
+    let wf = yaml::parse(src);
+    let on = &wf["on"];
+    if !on.is_null() && !triggers_pr(on) {
+        return vec![];
+    }
+    if on.is_null() || !wf["jobs"].is_object() || has_anchors(src) {
+        let mut stub = Leg::new(workflow, "*", 0);
+        stub.id = Path::new(workflow).file_stem().map_or("*".into(), |s| s.to_string_lossy().into_owned());
+        return vec![stub.not_run("unsupported-yaml")];
+    }
+    let ls = scan(src);
+    let found = jobs_at(&ls);
+    // jobs the scan missed (flow style, odd quoting) follow the ones it found
+    let mut names: Vec<String> = found.iter().map(|(n, _)| n.clone()).filter(|n| !wf["jobs"][n.as_str()].is_null()).collect();
+    let rest: Vec<String> = wf["jobs"].as_object().into_iter().flatten().map(|(n, _)| n.clone()).filter(|n| !names.contains(n)).collect();
+    names.extend(rest);
+    let planner = Planner { workflow, ls, dockerfiles, ctx, wf };
+    let names = in_needs_order(names, &planner.wf["jobs"]);
+    names.iter().flat_map(|n| planner.job(n, found.iter().find(|(f, _)| f == n).map(|f| f.1))).collect()
+}
+
+// ---- reading a rev ----
+
+fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let o = Command::new("git").arg("-C").arg(root).args(args).output().map_err(|e| format!("git: {e}"))?;
+    if o.status.success() {
+        Ok(o.stdout)
+    } else {
+        Err(format!("git {}: {}", args[0], String::from_utf8_lossy(&o.stderr).trim()))
+    }
+}
+
+fn git_line(root: &Path, args: &[&str]) -> Result<String, String> {
+    git(root, args).map(|o| String::from_utf8_lossy(&o).trim().to_string())
+}
+
+/// Regular files directly under `dir` at `sha` (not symlinks, trees or submodules), as repo-relative paths.
+fn ls_tree(root: &Path, sha: &str, dir: &str) -> Result<Vec<String>, String> {
+    let out = git(root, &["ls-tree", "-z", sha, &format!("{dir}/")])?;
+    Ok(String::from_utf8_lossy(&out).split('\0').filter_map(|e| e.split_once('\t').filter(|(meta, _)| meta.starts_with("100")).map(|(_, name)| name.to_string())).collect())
+}
+
+/// `owner/name` of an origin URL (`git@host:owner/name.git`, `https://host/owner/name`), or "".
+fn repo_slug(url: &str) -> String {
+    let u = url.trim().trim_end_matches('/');
+    let u = u.strip_suffix(".git").unwrap_or(u);
+    match u.rsplit(['/', ':']).take(2).collect::<Vec<_>>().as_slice() {
+        [name, owner] if !name.is_empty() && !owner.is_empty() => format!("{owner}/{name}"),
+        _ => String::new(),
+    }
+}
+
+/// Plans every workflow under `.github/workflows` as it is at `rev`, read with `git ls-tree` and `git show`, never
+/// from the working tree: the uncommitted edits are not what a push sends.
+pub fn plan(root: &Path, rev: &str, secrets: &Map<String, Value>) -> Result<Vec<Leg>, String> {
+    if rev.is_empty() || rev.starts_with('-') {
+        return Err(format!("{rev}: not a revision"));
+    }
+    let sha = git_line(root, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).map_err(|_| format!("{rev}: not a commit in {}", root.display()))?;
+    let dockerfiles: Vec<String> = ls_tree(root, &sha, ".looka/ci")?.iter().filter_map(|p| p.strip_prefix(".looka/ci/")?.strip_suffix(".Dockerfile")).map(str::to_string).collect();
+    let repo = git_line(root, &["config", "--get", "remote.origin.url"]).map(|u| repo_slug(&u)).unwrap_or_default();
+    // the PR's branch is the checked-out one, when `rev` is its tip
+    let head_ref = if git_line(root, &["rev-parse", "HEAD"]).is_ok_and(|h| h == sha) { git_line(root, &["symbolic-ref", "-q", "--short", "HEAD"]).unwrap_or_default() } else { String::new() };
+    let ctx = pr_ctx(&sha, &repo, &head_ref, secrets.clone());
+    let mut out = vec![];
+    for path in ls_tree(root, &sha, ".github/workflows")?.into_iter().filter(|p| p.ends_with(".yml") || p.ends_with(".yaml")) {
+        let src = git(root, &["show", &format!("{sha}:{path}")])?;
+        out.extend(legs(&path, &String::from_utf8_lossy(&src), &dockerfiles, &ctx));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::process::Command;
+
+    const PUSH_ONLY: &str = include_str!("../fixtures/ci-plan/push-only.yml");
+    const PR: &str = include_str!("../fixtures/ci-plan/pr.yml");
+    const IF: &str = include_str!("../fixtures/ci-plan/if.yml");
+    const MATRIX: &str = include_str!("../fixtures/ci-plan/matrix.yml");
+    const FROMJSON: &str = include_str!("../fixtures/ci-plan/fromjson.yml");
+    const IMAGE: &str = include_str!("../fixtures/ci-plan/image.yml");
+    const STEPS: &str = include_str!("../fixtures/ci-plan/steps.yml");
+    const ENV: &str = include_str!("../fixtures/ci-plan/env.yml");
+    const ANCHORS: &str = include_str!("../fixtures/ci-plan/anchors.yml");
+    const NEEDS: &str = include_str!("../fixtures/ci-plan/needs.yml");
+
+    fn plan_of(src: &str) -> Vec<Leg> {
+        let mut secrets = Map::new();
+        secrets.insert("NPM_TOKEN".into(), json!("tok"));
+        legs(".github/workflows/ci.yml", src, &[], &pr_ctx("abc123", "acme/app", "feature", secrets))
+    }
+
+    fn job<'a>(l: &'a [Leg], name: &str) -> &'a Leg {
+        l.iter().find(|l| l.job == name).unwrap_or_else(|| panic!("no leg for job {name}"))
+    }
+
+    #[test]
+    fn only_pull_request_workflows_run() {
+        assert!(plan_of(PUSH_ONLY).is_empty());
+        let l = plan_of(PR);
+        assert_eq!(l.len(), 1);
+        assert_eq!((l[0].id.as_str(), l[0].job.as_str(), l[0].job_line), ("test", "test", 7));
+        assert_eq!(l[0].workflow, ".github/workflows/ci.yml");
+        assert_eq!((l[0].at, l[0].runs_on.as_str(), l[0].timeout_min), (Where::Docker, "ubuntu-latest", 15));
+    }
+
+    #[test]
+    fn if_is_evaluated_as_a_pull_request() {
+        let l = plan_of(IF);
+        assert_eq!(l.iter().map(|l| l.job.as_str()).collect::<Vec<_>>(), ["pr-only", "lighthouse"], "push-only is left out");
+        assert_eq!(l[0].at, Where::Docker);
+        assert_eq!(l[1].at, Where::NotRun);
+        assert_eq!(l[1].reason.as_deref(), Some("unsupported-if: hashFiles"));
+    }
+
+    #[test]
+    fn matrix_expands_with_include_and_exclude() {
+        let l = plan_of(MATRIX);
+        assert_eq!(l.len(), 5);
+        let win: Vec<_> = l.iter().filter(|l| l.matrix["os"] == "windows-latest").collect();
+        assert_eq!(win.len(), 2);
+        assert!(win.iter().all(|l| l.at == Where::GithubOnly && l.runs_on == "windows-latest"));
+        let mac: Vec<_> = l.iter().filter(|l| l.matrix["os"] == "macos-latest").collect();
+        assert_eq!((mac.len(), mac[0].at, &mac[0].matrix["node"]), (1, Where::Native, &json!("22")), "macos 20 is excluded");
+        let u22 = l.iter().find(|l| l.matrix["os"] == "ubuntu-latest" && l.matrix["node"] == "22").unwrap();
+        assert_eq!(u22.matrix["extra"], "x");
+        assert_eq!(u22.id, "test-ubuntu-latest-22-x");
+        let u20 = l.iter().find(|l| l.matrix["os"] == "ubuntu-latest" && l.matrix["node"] == "20").unwrap();
+        assert!(u20.matrix.get("extra").is_none());
+        assert_eq!(u20.id, "test-ubuntu-latest-20");
+        assert_eq!(u20.at, Where::Docker);
+    }
+
+    #[test]
+    fn matrix_from_a_fromjson_expression() {
+        let l = plan_of(FROMJSON);
+        let got: Vec<_> = l.iter().map(|l| (l.matrix["os"].as_str().unwrap(), l.at)).collect();
+        assert_eq!(got, [("ubuntu-latest", Where::Docker), ("windows-latest", Where::GithubOnly), ("macos-latest", Where::Native)]);
+    }
+
+    #[test]
+    fn image_comes_from_the_setup_action() {
+        let l = plan_of(IMAGE);
+        assert_eq!(job(&l, "node").image.as_deref(), Some("node:22-bookworm"));
+        assert_eq!(job(&l, "plain").image.as_deref(), Some("buildpack-deps:bookworm"));
+        let two = job(&l, "two");
+        assert_eq!((two.at, two.reason.as_deref()), (Where::NotRun, Some("needs-image")));
+        let l = legs(".github/workflows/ci.yml", IMAGE, &["two".to_string()], &pr_ctx("abc123", "acme/app", "feature", Map::new()));
+        let two = job(&l, "two");
+        assert_eq!((two.at, two.reason.as_deref()), (Where::Docker, None));
+        assert_eq!(two.dockerfile.as_deref(), Some(".looka/ci/two.Dockerfile"));
+        assert_eq!(two.image, None);
+        assert_eq!(job(&l, "plain").dockerfile, None);
+    }
+
+    #[test]
+    fn steps_map_to_run_noop_or_skip() {
+        let l = plan_of(STEPS);
+        let k: Vec<_> = l[0].steps.iter().map(|s| s.kind.clone()).collect();
+        assert_eq!(k[0], StepKind::Noop);
+        assert_eq!(k[1], StepKind::Noop);
+        assert_eq!(k[2], StepKind::Skip("unsupported-uses: foo/bar@v1".into()));
+        assert_eq!(k[3], StepKind::Skip("unsupported-expression: steps.x.outputs.y".into()));
+        assert_eq!(k[4], StepKind::Run { script: "echo hi".into(), shell: "sh -e {0}".into(), wd: None, env: Map::new() });
+        assert_eq!(l[0].steps[2].line, 12);
+        assert_eq!(l[0].steps[0].name, "actions/checkout@v4");
+        assert_eq!(l[0].steps[4].name, "echo hi");
+    }
+
+    #[test]
+    fn env_working_directory_services_and_step_conditions() {
+        let l = plan_of(ENV);
+        let t = &l[0];
+        assert_eq!(t.timeout_min, 20);
+        assert_eq!(t.services.len(), 1);
+        let pg = &t.services[0];
+        assert_eq!((pg.name.as_str(), pg.image.as_str(), pg.health.as_deref()), ("postgres", "postgres:16", Some("pg_isready -U postgres")));
+        assert_eq!(pg.env["POSTGRES_PASSWORD"], "pw");
+        let StepKind::Run { script, shell, wd, env } = &t.steps[0].kind else { panic!("{:?}", t.steps[0]) };
+        assert_eq!((script.as_str(), shell.as_str(), wd.as_deref()), ("echo $LEVEL pull_request", "bash -e {0}", Some("app")));
+        assert_eq!(*env, json!({"LEVEL": "step", "ONLY_WF": "pull_request", "TOKEN": "tok"}).as_object().unwrap().clone(), "workflow, then job, then step");
+        let StepKind::Run { wd, env, .. } = &t.steps[1].kind else { panic!() };
+        assert_eq!((wd.as_deref(), &env["LEVEL"]), (Some("sub"), &json!("job")));
+        assert!(t.steps[1].continue_on_error && !t.steps[0].continue_on_error);
+        assert_eq!(t.steps[2].kind, StepKind::Noop, "if: is false for a pull request");
+        assert_eq!(t.steps[3].kind, StepKind::Skip("unsupported-if: always".into()));
+    }
+
+    #[test]
+    fn yaml_the_parser_cannot_represent_is_not_planned() {
+        let l = plan_of(ANCHORS);
+        assert_eq!(l.len(), 1);
+        assert_eq!((l[0].at, l[0].reason.as_deref()), (Where::NotRun, Some("unsupported-yaml")));
+        assert_eq!(l[0].id, "ci");
+    }
+
+    #[test]
+    fn jobs_come_in_needs_order_and_odd_runners_are_reported() {
+        let l = plan_of(NEEDS);
+        assert_eq!(l.iter().map(|l| l.job.as_str()).collect::<Vec<_>>(), ["lint", "build", "deploy"]);
+        assert_eq!(l[0].reason.as_deref(), Some("unsupported-runs-on: self-hosted"));
+        assert_eq!(l[0].at, Where::NotRun);
+        assert_eq!(l[2].needs, ["build", "lint"]);
+    }
+
+    #[test]
+    fn step_lines_point_at_each_item() {
+        assert_eq!(step_lines(PR, "test"), [10, 11, 13]);
+        assert_eq!(step_lines(PR, "nope"), Vec::<usize>::new());
+        // GitHub-style list at the key's own indentation
+        assert_eq!(step_lines("jobs:\n  a:\n    steps:\n    - run: x\n    - run: y\n  b:\n    steps:\n      - run: z\n", "a"), [4, 5]);
+        assert_eq!(step_lines("jobs:\n  a:\n    steps:\n    - run: x\n    - run: y\n  b:\n    steps:\n      - run: z\n", "b"), [8]);
+    }
+
+    fn sh(dir: &std::path::Path, args: &[&str]) {
+        let o = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn plan_reads_workflows_at_rev() {
+        let dir = std::env::temp_dir().join(format!("lkc-workflow-{}-rev", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(dir.join(".looka/ci")).unwrap();
+        let wf = dir.join(".github/workflows/pr.yml");
+        std::fs::write(&wf, "name: CI\non: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo old\n").unwrap();
+        std::fs::write(dir.join(".looka/ci/test.Dockerfile"), "FROM scratch\n").unwrap();
+        sh(&dir, &["init", "-q"]);
+        sh(&dir, &["remote", "add", "origin", "git@github.com:acme/app.git"]);
+        sh(&dir, &["add", "."]);
+        sh(&dir, &["commit", "-q", "-m", "init"]);
+        std::fs::write(&wf, std::fs::read_to_string(&wf).unwrap().replace("echo old", "echo new")).unwrap();
+        std::fs::write(dir.join(".github/workflows/untracked.yml"), "on: pull_request\njobs:\n  x:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo x\n").unwrap();
+
+        let l = plan(&dir, "HEAD", &Map::new()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(l.len(), 1, "the untracked workflow is not at HEAD");
+        assert_eq!(l[0].workflow, ".github/workflows/pr.yml");
+        let StepKind::Run { script, .. } = &l[0].steps[0].kind else { panic!() };
+        assert_eq!(script, "echo old");
+        assert_eq!(l[0].dockerfile.as_deref(), Some(".looka/ci/test.Dockerfile"));
+        assert!(plan(&dir, "HEAD", &Map::new()).is_err(), "not a repository any more");
+    }
+
+    #[test]
+    fn plan_refuses_an_option_as_rev() {
+        let e = plan(std::path::Path::new("."), "--output=/tmp/x", &Map::new()).unwrap_err();
+        assert!(e.contains("--output"), "{e}");
+    }
+
+    #[test]
+    fn repository_comes_from_an_origin_url() {
+        for (u, want) in [("git@github.com:acme/app.git", "acme/app"), ("https://github.com/acme/app", "acme/app"), ("https://github.com/acme/app.git/", "acme/app"), ("app", "")] {
+            assert_eq!(repo_slug(u), want, "{u}");
+        }
+    }
+}
