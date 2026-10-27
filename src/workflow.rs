@@ -1487,7 +1487,7 @@ mod tests {
     /// reads it, which is unknown whether it comes out true or false; one set over it without a secret is known again.
     #[test]
     fn a_missing_secret_routed_through_env_leaves_an_if_unknown() {
-        let src = "on: pull_request\nenv:\n  WF_TOKEN: ${{ secrets.WF }}\n  OVER: ${{ secrets.WF }}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      HAS_TOKEN: ${{ secrets.DEPLOY_TOKEN != '' }}\n      COPY: x${{ env.WF_TOKEN }}\n      OVER: plain\n    steps:\n      - name: deploy\n        if: env.HAS_TOKEN == 'true'\n        run: exit 1\n      - name: no deploy\n        if: env.HAS_TOKEN != 'true'\n        run: echo none\n      - if: env.wf_token != '' || env.COPY == 'x'\n        run: echo wf\n      - if: env.OVER == 'plain'\n        run: echo over\n";
+        let src = "on: pull_request\nenv:\n  WF_TOKEN: ${{ secrets.WF }}\n  OVER: ${{ secrets.WF }}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      HAS_TOKEN: ${{ secrets.DEPLOY_TOKEN != '' }}\n      OVER: plain\n    steps:\n      - name: deploy\n        if: env.HAS_TOKEN == 'true'\n        run: exit 1\n      - name: no deploy\n        if: env.HAS_TOKEN != 'true'\n        run: echo none\n      - env:\n          COPY: x${{ env.WF_TOKEN }}\n        if: env.WF_TOKEN != '' || env.COPY == 'x'\n        run: echo wf\n      - if: env.OVER == 'plain'\n        run: echo over\n";
         let kinds = |secrets: &[(&str, &str)]| {
             let mut cx = pr_ctx("abc123", "acme/app", "feature", "main", "", Map::new());
             cx.secrets = secrets.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();

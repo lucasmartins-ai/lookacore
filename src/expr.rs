@@ -284,7 +284,9 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
     if known.is_some_and(|k| !k.iter().any(|n| n.eq_ignore_ascii_case(first))) || (head == "steps" && get_ci(map, first).is_some_and(Value::is_null)) {
         return Err(p.to_string());
     }
-    let mut cur = get_ci(map, first);
+    // `env` keys are case-sensitive, as on GitHub's Linux and macOS runners; every other property name is not
+    let exact = head == "env";
+    let mut cur = if exact { map.get(first) } else { get_ci(map, first) };
     if let (Some(what), None) = (missing, cur) {
         note(warn, format!("{what} {first} was empty"));
         if what == "secret" {
@@ -300,15 +302,14 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
     let lacks = match head.as_str() {
         "github" if first.eq_ignore_ascii_case("event") => v.is_null() && key.is_some_and(|k| EVENT_KEYS.iter().any(|e| e.eq_ignore_ascii_case(k))),
         "github" => v.is_null(),
-        "env" if v.is_null() && !ctx.env_open.is_empty() && get_ci(map, first).is_none() => {
+        "env" if v.is_null() && !ctx.env_open.is_empty() && !map.contains_key(first) => {
             ctx.env_open.iter().for_each(|o| note(unknown, o.replace("{key}", p)));
             return Ok((v, true));
         }
         "env" => {
-            let why = ctx.unknown_env.iter().find(|(k, _)| k.eq_ignore_ascii_case(first)).map(|(_, why)| why.clone());
-            let lacks = why.is_some();
-            why.into_iter().flatten().for_each(|w| note(unknown, w));
-            return Ok((v, lacks));
+            let why = ctx.unknown_env.get(first);
+            why.into_iter().flatten().for_each(|w| note(unknown, w.clone()));
+            return Ok((v, why.is_some()));
         }
         _ => false,
     };
@@ -654,6 +655,23 @@ mod tests {
             assert_eq!(known(p, &c), (false, vec![format!("{p} is null here")]), "{p}");
         }
         assert_eq!(known("github.event.pull_request.draft == false", &c), (true, vec![]));
+    }
+
+    /// `env` keys match exactly, as on GitHub's Linux and macOS runners (the runner's `env` context is a
+    /// `CaseSensitiveDictionaryContextData` there): `env.foo` is not `FOO`, nor is an unknown mark or a missing key of
+    /// another case. Context names, and every other context's property names, match in any case.
+    #[test]
+    fn env_keys_match_exactly() {
+        let mut c = ctx();
+        c.env.insert("FOO".into(), json!("x"));
+        c.unknown_env.insert("TOKEN".into(), vec!["secret T missing".into()]);
+        c.env.insert("TOKEN".into(), json!(""));
+        assert_eq!(known("env.FOO == 'x' && ENV.FOO == 'x'", &c), (true, vec![]));
+        assert_eq!(known("env.foo", &c), (false, vec![]), "null: another key");
+        assert_eq!(known("env.token == ''", &c), (true, vec![]), "TOKEN's mark is not token's");
+        assert_eq!(known("matrix.OS == 'ubuntu-latest' && secrets.token == 's3'", &c), (true, vec![]));
+        c.env_open = vec!["{key} may come from x".into()];
+        assert_eq!(known("env.foo", &c), (false, vec!["env.foo may come from x".to_string()]), "a key nothing set, so open");
     }
 
     /// A `github` field lkc lacks (`head_ref` off a branch, `base_ref` with no `origin/HEAD`) is unknown, never `''`.
