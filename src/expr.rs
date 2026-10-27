@@ -377,6 +377,23 @@ pub fn eval_known(src: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Ve
     ev(&parse(src)?, ctx, warn, unknown).map(|(v, _)| v)
 }
 
+/// The context of every path in `src`, lowercased (`github`, `secrets`, ...), read or not: GitHub checks each against
+/// the place of the expression.
+pub fn contexts(src: &str) -> Result<Vec<String>, String> {
+    fn walk(n: &Node, out: &mut Vec<String>) {
+        match n {
+            Node::Lit(_) => {}
+            Node::Path(p) => out.push(p.split('.').next().unwrap_or("").to_ascii_lowercase()),
+            Node::Not(x) => walk(x, out),
+            Node::Bin(_, a, b) => [a, b].into_iter().for_each(|x| walk(x, out)),
+            Node::Call(_, args) => args.iter().for_each(|x| walk(x, out)),
+        }
+    }
+    let mut out = vec![];
+    walk(&parse(src)?, &mut out);
+    Ok(out)
+}
+
 fn parse(src: &str) -> Result<Node, String> {
     let mut p = Parser { toks: lex(src)?, at: 0 };
     let node = p.or()?;

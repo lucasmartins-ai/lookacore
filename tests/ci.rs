@@ -469,8 +469,9 @@ fn needs_order_is_respected() {
 }
 
 /// The final review's M4 repro end to end. A local push is a same-repo PR, so `preview` runs, `e2e` (which needs it)
-/// runs and fails, and the run fails, as on GitHub. With `preview` gated on a secret this host lacks, neither runs and
-/// the run is not verified: never a pass with `e2e` dropped.
+/// runs and fails, and the run fails, as on GitHub. With `preview` gated on what this host lacks (the PR's title), or
+/// on a secret, which GitHub rejects in an `if:`, neither runs and the run is not verified: never a pass with `e2e`
+/// dropped.
 #[test]
 fn a_job_github_may_run_is_never_dropped() {
     if !docker_up() {
@@ -483,11 +484,13 @@ fn a_job_github_may_run_is_never_dropped() {
     let (code, v) = ci_json(&dir, &home, &[]);
     assert_eq!((code, legs(&v)), (1, vec![row("preview", "docker", Value::Null, "passed"), row("e2e", "docker", Value::Null, "failed"), row("unit", "docker", Value::Null, "passed")]), "{v}");
     done(&dir, &home);
-    let (dir, home) = wf_repo("nosecret", &wf("secrets.DEPLOY_TOKEN != ''"));
-    let (code, v) = ci_json(&dir, &home, &[]);
-    let unknown = json!("if: unknown locally (secret DEPLOY_TOKEN missing)");
-    assert_eq!((code, legs(&v)), (2, vec![row("preview", "not-run", unknown, "not-run"), row("e2e", "not-run", json!("needs: preview did not run locally"), "not-run"), row("unit", "docker", Value::Null, "passed")]), "{v}");
-    done(&dir, &home);
+    // a job GitHub rejects keeps no steps
+    for (name, cond, why, step) in [("title", "contains(github.event.pull_request.title, '[preview]')", "if: unknown locally (github.event.pull_request.title is null here)", json!("not-run")), ("secretif", "secrets.DEPLOY_TOKEN != ''", "invalid on GitHub: secrets is not allowed in jobs.<job_id>.if", Value::Null)] {
+        let (dir, home) = wf_repo(name, &wf(cond));
+        let (code, v) = ci_json(&dir, &home, &[]);
+        assert_eq!((code, legs(&v)), (2, vec![(json!("preview"), json!("not-run"), json!(why), step), row("e2e", "not-run", json!("needs: preview did not run locally"), "not-run"), row("unit", "docker", Value::Null, "passed")]), "{v}");
+        done(&dir, &home);
+    }
 }
 
 /// GitHub's documented pattern, `env: HAS_TOKEN: ${{ secrets.TOKEN != '' }}` then `if: env.HAS_TOKEN == 'true'`, with
