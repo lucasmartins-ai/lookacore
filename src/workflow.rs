@@ -26,11 +26,27 @@ pub enum StepKind {
     /// Left out, with the reason to report: `unsupported-uses: x/y@v1`, `unsupported-expression: …`, `unsupported-if: …`,
     /// `if: unknown locally (…)`.
     Skip(String),
+    /// A `run:` step whose `if:` or text reads `env` or `steps` after a step that runs: `$GITHUB_ENV`, `$GITHUB_OUTPUT`
+    /// and how the steps before it went decide it, so it is planned when it is reached (`plan_late`).
+    Late(Box<Late>),
+}
+
+/// What `plan_late` needs to plan a step as `step_kind` does: the step, and what it sees besides itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Late {
+    step: Value,
+    cx: Ctx,
+    warn: Vec<String>,
+    shell: Option<String>,
+    wd: Option<String>,
+    actions: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step {
     pub name: String,
+    /// its `id:`, which the `steps` context goes by
+    pub id: Option<String>,
     pub line: usize,
     pub kind: StepKind,
     pub continue_on_error: bool,
@@ -114,8 +130,17 @@ impl Leg {
 }
 
 /// `github.workspace` as a native leg is planned: its temp dir only exists when it runs, and `run_native` puts it in
-/// place of this, in each step's script, shell, `working-directory` and env.
+/// place of this, in each step's script, shell, `working-directory` and env (`in_workspace`).
 pub const NATIVE_WS: &str = "/__lkc_native_ws__";
+
+/// A `Run` step with the workspace `ws` in place of `NATIVE_WS`; any other kind as it is.
+pub fn in_workspace(kind: &mut StepKind, ws: &str) {
+    if let StepKind::Run { script, shell, wd, env } = kind {
+        let at = |s: &str| s.replace(NATIVE_WS, ws);
+        (*script, *shell, *wd) = (at(script), at(shell), wd.as_deref().map(at));
+        env.values_mut().for_each(|v| *v = Value::from(at(&expr::text(v))));
+    }
+}
 
 /// The context of a pull request build of `sha`: what `github.*`, `runner.*` and `secrets.*` read in a leg. `plan` adds
 /// `vars.*`. The event is what a push here makes on GitHub: an open, ready (not draft), unmerged PR from this repo (not
@@ -565,7 +590,9 @@ fn step_kind(s: &Value, sc: &Scope, cx: &Ctx, tools: &mut Vec<Option<String>>, w
     Ok(StepKind::Run { script, shell: shell_cmd(s["shell"].as_str().or(sc.shell)), wd, env })
 }
 
-fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<String>>) -> Step {
+/// A step as `step_kind` plans it, or `Late` when `ran_before` (a step before it runs) and it is a `run:` step that reads
+/// `env` or `steps`. A `uses:` step after one that runs reads an `env` key the plan lacks as unknown (`Ctx::env_open`).
+fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<String>>, ran_before: bool) -> Step {
     let cx = sc.cx;
     let shown = |t: &str| expr::interpolate(t, cx).unwrap_or_else(|_| t.to_string());
     let name = s["name"]
@@ -576,16 +603,45 @@ fn step(s: &Value, i: usize, line: usize, sc: &Scope, tools: &mut Vec<Option<Str
         .unwrap_or_else(|| format!("step {}", i + 1));
     let continue_on_error = s["continue-on-error"].as_str().is_some_and(|c| shown(c) == "true");
     let (mut own, mut setup) = (vec![], None);
-    let kind = step_kind(s, sc, cx, tools, &mut own, &mut setup).unwrap_or_else(StepKind::Skip);
-    // a step that runs nothing uses no env, but keeps the secrets and vars that made it what it is (its `if:`, `with:`)
-    let runs = matches!(kind, StepKind::Run { .. });
-    let mut warnings = if runs { sc.warn.to_vec() } else { vec![] };
+    let late = |c: Vec<String>| c.iter().any(|c| c == "env" || c == "steps");
+    let reads_late = s["if"].as_str().is_some_and(|c| late(expr::contexts(expr::wrapped(c).unwrap_or(c)).unwrap_or_default()))
+        || [s["run"].as_str(), s["working-directory"].as_str().or(sc.wd)].into_iter().flatten().chain(s["env"].as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str())).any(|t| late(expr::text_contexts(t)));
+    let kind = if ran_before && s["run"].is_string() && reads_late {
+        StepKind::Late(Box::new(Late { step: s.clone(), cx: cx.clone(), warn: sc.warn.to_vec(), shell: sc.shell.map(str::to_string), wd: sc.wd.map(str::to_string), actions: sc.actions.to_vec() }))
+    } else {
+        step_kind(s, sc, &Ctx { env_open: ran_before, ..cx.clone() }, tools, &mut own, &mut setup).unwrap_or_else(StepKind::Skip)
+    };
+    let warnings = merged(&kind, sc.warn, own);
+    Step { name, id: s["id"].as_str().map(str::to_string), line, kind, continue_on_error, warnings, setup }
+}
+
+/// A step's warnings: the env's (`warn`) when it runs, and its own. A step that runs nothing uses no env, but keeps the
+/// secrets and vars that made it what it is (its `env:`, `if:`, `with:`).
+fn merged(kind: &StepKind, warn: &[String], own: Vec<String>) -> Vec<String> {
+    let mut out = if matches!(kind, StepKind::Run { .. } | StepKind::Late(_)) { warn.to_vec() } else { vec![] };
     for w in own {
-        if !warnings.contains(&w) {
-            warnings.push(w);
+        if !out.contains(&w) {
+            out.push(w);
         }
     }
-    Step { name, line, kind, continue_on_error, warnings, setup }
+    out
+}
+
+/// A `Late` step once it is reached, and its warnings: planned as `step_kind` plans any step, with the `env` context
+/// it really gets (the workflow's and job's env, what `$GITHUB_ENV` carried over it, then its own) and the `steps`
+/// context so far. A key `carried` lacks is null for sure: nothing set it.
+pub fn plan_late(l: &Late, carried: &std::collections::BTreeMap<String, String>, steps: &Map<String, Value>) -> (StepKind, Vec<String>) {
+    let mut cx = l.cx.clone();
+    for (k, v) in carried {
+        cx.env.insert(k.clone(), v.clone().into());
+        cx.unknown_env.remove(k);
+    }
+    cx.steps = Some(steps.clone());
+    let sc = Scope { cx: &cx, warn: &l.warn, shell: l.shell.as_deref(), wd: l.wd.as_deref(), actions: &l.actions };
+    let (mut own, mut setup) = (vec![], None);
+    let kind = step_kind(&l.step, &sc, &cx, &mut vec![], &mut own, &mut setup).unwrap_or_else(StepKind::Skip);
+    let warnings = merged(&kind, &l.warn, own);
+    (kind, warnings)
 }
 
 struct Planner<'a> {
@@ -692,7 +748,11 @@ impl Planner<'_> {
         let sc = Scope { cx: &env, warn: &env_warn, shell: dflt("shell"), wd: dflt("working-directory"), actions: &self.actions };
         let lines = idx.map(|i| steps_at(&self.ls, i)).unwrap_or_default();
         let (mut tools, job_line) = (vec![], leg.job_line);
-        let steps = job["steps"].as_array().into_iter().flatten().enumerate().map(|(i, s)| step(s, i, lines.get(i).copied().unwrap_or(job_line), &sc, &mut tools)).collect();
+        let mut steps: Vec<Step> = vec![];
+        for (i, s) in job["steps"].as_array().into_iter().flatten().enumerate() {
+            let ran_before = steps.iter().any(|s| matches!(s.kind, StepKind::Run { .. } | StepKind::Late(_)));
+            steps.push(step(s, i, lines.get(i).copied().unwrap_or(job_line), &sc, &mut tools, ran_before));
+        }
         leg.services = services;
         leg.steps = steps;
         if !docker {
@@ -865,6 +925,14 @@ mod tests {
         let mut secrets = Map::new();
         secrets.insert("NPM_TOKEN".into(), json!("tok"));
         legs(".github/workflows/ci.yml", src, &[], &pr_ctx("abc123", "acme/app", "feature", "main", "", secrets))
+    }
+
+    /// A step's kind once reached with nothing in `$GITHUB_ENV` and no `steps` so far: a `Late` one is planned then.
+    fn reached(s: &Step) -> StepKind {
+        match &s.kind {
+            StepKind::Late(l) => plan_late(l, &Default::default(), &Map::new()).0,
+            k => k.clone(),
+        }
     }
 
     fn job<'a>(l: &'a [Leg], name: &str) -> &'a Leg {
@@ -1206,6 +1274,32 @@ mod tests {
         assert_eq!(kinds(json!({}))[0], StepKind::Skip("if: unknown locally (secret TOKEN missing)".into()));
     }
 
+    /// After a step that runs, `$GITHUB_ENV` and `$GITHUB_OUTPUT` may have set what a step reads from `env` or `steps`:
+    /// such a `run:` step is planned when it is reached (`plan_late`), with the env it really gets (the job's, then what
+    /// `$GITHUB_ENV` carried, then its own) and the `steps` context so far. A `uses:` step there that reads an `env` key
+    /// the plan lacks is unknown, never a known null.
+    #[test]
+    fn what_github_env_and_outputs_decide_is_planned_when_reached() {
+        let src = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      JOB: j\n    steps:\n      - if: env.FLAG == 'true'\n        run: echo first\n      - id: changes\n        run: echo FLAG=true >> \"$GITHUB_ENV\"\n      - name: gate\n        if: env.FLAG == 'true' && steps.changes.outputs.web == 'true'\n        run: echo ${{ env.FLAG }} ${{ env.JOB }}\n      - name: plain\n        run: echo no expression\n      - uses: foo/bar@v1\n        if: env.FLAG == 'true'\n      - uses: actions/checkout@v4\n        if: env.JOB == 'j'\n";
+        let l = legs(".github/workflows/ci.yml", src, &[], &pr_ctx("abc123", "acme/app", "feature", "main", "", Map::new())).remove(0);
+        let s = &l.steps;
+        assert_eq!(s[0].kind, StepKind::Noop, "nothing ran before it: FLAG is null for sure");
+        assert!(matches!(s[1].kind, StepKind::Run { .. }) && matches!(s[3].kind, StepKind::Run { .. }), "{:?}", s[3].kind);
+        assert_eq!(s[1].id.as_deref(), Some("changes"));
+        let StepKind::Late(late) = &s[2].kind else { panic!("{:?}", s[2].kind) };
+        assert_eq!(s[4].kind, StepKind::Skip("if: unknown locally (env.FLAG may come from $GITHUB_ENV)".into()));
+        assert_eq!(s[5].kind, StepKind::Noop, "JOB is planned: known");
+        let carried = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>();
+        let changes = |web: &str| json!({"changes": {"outputs": {"web": web}, "outcome": "success", "conclusion": "success"}}).as_object().unwrap().clone();
+        let (k, _) = plan_late(late, &carried(&[("FLAG", "true")]), &changes("true"));
+        let StepKind::Run { script, env, .. } = &k else { panic!("{k:?}") };
+        assert_eq!((script.as_str(), &env["FLAG"]), ("echo true j", &json!("true")));
+        assert_eq!(plan_late(late, &carried(&[]), &changes("true")).0, StepKind::Noop, "no FLAG in $GITHUB_ENV: null for sure");
+        assert_eq!(plan_late(late, &carried(&[("FLAG", "true")]), &changes("false")).0, StepKind::Noop);
+        let stood_in = json!({"changes": null}).as_object().unwrap().clone(); // an action lkc stood in for
+        assert_eq!(plan_late(late, &carried(&[("FLAG", "true")]), &stood_in).0, StepKind::Skip("unsupported-if: steps.changes.outputs.web".into()));
+    }
+
     /// GitHub rejects an `if:` that reads a context its place doesn't allow: `secrets` in any `if:`, and anything but
     /// `github`, `needs`, `vars` and `inputs` in a job's. It checks every read, reached or not, and rejects the whole
     /// file, so the job is planned not run with that reason whatever else holds: a declared secret, a skipped job it
@@ -1241,10 +1335,11 @@ mod tests {
         let kinds = |secrets: &[(&str, &str)]| {
             let mut cx = pr_ctx("abc123", "acme/app", "feature", "main", "", Map::new());
             cx.secrets = secrets.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-            legs(".github/workflows/ci.yml", src, &[], &cx).remove(0).steps.into_iter().map(|s| match s.kind {
+            legs(".github/workflows/ci.yml", src, &[], &cx).remove(0).steps.iter().map(|s| match reached(s) {
                 StepKind::Run { .. } => "run".to_string(),
                 StepKind::Noop => "noop".to_string(),
                 StepKind::Skip(r) => r,
+                StepKind::Late(_) => unreachable!(),
             }).collect::<Vec<_>>()
         };
         let unknown = |s: &str| format!("if: unknown locally (secret {s} missing)");

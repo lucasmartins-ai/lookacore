@@ -73,7 +73,7 @@ fn run_id(name: &str) -> String {
 
 fn run(name: &str, steps: &[&str], env: &[(&str, &str)]) -> Step {
     let env = env.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-    Step { name: name.into(), line: 1, kind: StepKind::Run { script: steps.join("\n"), shell: "bash -e {0}".into(), wd: None, env }, continue_on_error: false, warnings: vec![], setup: None }
+    Step { name: name.into(), id: None, line: 1, kind: StepKind::Run { script: steps.join("\n"), shell: "bash -e {0}".into(), wd: None, env }, continue_on_error: false, warnings: vec![], setup: None }
 }
 
 fn statuses(r: &ci_run::LegResult) -> Vec<&str> {
@@ -560,6 +560,21 @@ fn a_steps_own_env_gates_it_end_to_end() {
     secrets_file(&home, "stepenvif", "TOKEN=t\n", 0o600);
     let (code, v) = ci_json(&dir, &home, &[]);
     assert_eq!((code, &v["legs"][0]["steps"][0]["status"]), (1, &json!("failed")), "{v}");
+    done(&dir, &home);
+}
+
+/// "Detect changes, then gate": a step sets `$GITHUB_ENV` and `$GITHUB_OUTPUT`, and the steps after it read them in
+/// their `if:` and text. They run as on GitHub, so the gated `exit 1` fails the run; an `env` key nothing set is null.
+#[test]
+fn github_env_and_outputs_gate_the_steps_after_them() {
+    if !docker_up() {
+        return;
+    }
+    let wf = "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - id: changes\n        run: |\n          echo FLAG=true >> \"$GITHUB_ENV\"\n          echo web=true >> \"$GITHUB_OUTPUT\"\n      - name: env gate\n        if: env.FLAG == 'true'\n        run: test \"${{ env.FLAG }}\" = true\n      - name: never\n        if: env.NOPE == 'x'\n        run: exit 2\n      - name: output gate\n        if: steps.changes.outputs.web == 'true'\n        run: exit 1\n";
+    let (dir, home) = wf_repo("gate", wf);
+    let (code, v) = ci_json(&dir, &home, &[]);
+    let s = |i: usize| (v["legs"][0]["steps"][i]["status"].clone(), v["legs"][0]["steps"][i]["log"].is_string());
+    assert_eq!((code, s(1), s(2), s(3)), (1, (json!("passed"), true), (json!("passed"), false), (json!("failed"), true)), "{v}");
     done(&dir, &home);
 }
 

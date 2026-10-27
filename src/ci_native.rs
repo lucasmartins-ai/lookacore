@@ -201,16 +201,10 @@ fn not_run(mut out: LegResult, why: String) -> LegResult {
     out
 }
 
-/// The leg with its temp workspace `ws` in place of `workflow::NATIVE_WS`.
+/// The leg with its temp workspace `ws` in place of `workflow::NATIVE_WS`; a `Late` step gets it once it is planned.
 fn in_workspace(leg: &Leg, ws: &str) -> Leg {
-    let at = |s: &str| s.replace(workflow::NATIVE_WS, ws);
     let mut leg = leg.clone();
-    for s in &mut leg.steps {
-        if let StepKind::Run { script, shell, wd, env } = &mut s.kind {
-            (*script, *shell, *wd) = (at(script), at(shell), wd.as_deref().map(at));
-            env.values_mut().for_each(|v| *v = Value::from(at(&expr::text(v))));
-        }
-    }
+    leg.steps.iter_mut().for_each(|s| workflow::in_workspace(&mut s.kind, ws));
     leg
 }
 

@@ -5,7 +5,7 @@
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Ctx {
     pub github: Map<String, Value>,
     pub env: Map<String, Value>,
@@ -15,6 +15,11 @@ pub struct Ctx {
     pub vars: Map<String, Value>,
     /// why an `env` value rests on what lkc doesn't know (`secret X missing`, ...): an `if:` that reads it is unknown too
     pub unknown_env: BTreeMap<String, Vec<String>>,
+    /// an `env` key this ctx lacks may still be set by `$GITHUB_ENV` (a step before ran): reading one is unknown
+    pub env_open: bool,
+    /// the `steps` context: `None` when it isn't known yet (planning), else each step so far by id; a null one is a step
+    /// lkc stood in for or couldn't run, whose outputs and outcome it doesn't know (reading them is unsupported)
+    pub steps: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -252,6 +257,7 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
         "runner" => (&ctx.runner, Some(&["os", "arch"]), None),
         "env" => (&ctx.env, None, None),
         "matrix" => (&ctx.matrix, None, None),
+        "steps" => (ctx.steps.as_ref().ok_or_else(|| p.to_string())?, None, None),
         "secrets" => (&ctx.secrets, None, Some("secret")),
         "vars" => (&ctx.vars, None, Some("var")),
         _ => return Err(p.to_string()),
@@ -261,7 +267,7 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
         // `vars` goes with `secrets`, as the spec has it
         return if known.is_none() && missing.is_none() { Ok((Value::Object(map.clone()), false)) } else { Err(p.to_string()) };
     };
-    if known.is_some_and(|k| !k.iter().any(|n| n.eq_ignore_ascii_case(first))) {
+    if known.is_some_and(|k| !k.iter().any(|n| n.eq_ignore_ascii_case(first))) || (head == "steps" && get_ci(map, first).is_some_and(Value::is_null)) {
         return Err(p.to_string());
     }
     let note = |to: &mut Vec<String>, w: String| {
@@ -285,6 +291,10 @@ fn path(p: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -
     let lacks = match head.as_str() {
         "github" if first.eq_ignore_ascii_case("event") => v.is_null() && key.is_some_and(|k| EVENT_KEYS.iter().any(|e| e.eq_ignore_ascii_case(k))),
         "github" => v.is_null(),
+        "env" if v.is_null() && ctx.env_open && get_ci(map, first).is_none() => {
+            note(unknown, format!("{p} may come from $GITHUB_ENV"));
+            return Ok((v, true));
+        }
         "env" => {
             let why = ctx.unknown_env.iter().find(|(k, _)| k.eq_ignore_ascii_case(first)).map(|(_, why)| why.clone());
             let lacks = why.is_some();
@@ -385,6 +395,16 @@ pub fn eval_value(src: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Ve
     ev(&parse(src)?, ctx, warn, unknown, false).map(|(v, _)| v)
 }
 
+/// `contexts` of every `${{ }}` in the text `s`; what doesn't parse adds none.
+pub fn text_contexts(s: &str) -> Vec<String> {
+    let (mut out, mut rest) = (vec![], s);
+    while let Ok(Some((_, e, post))) = split_expr(rest) {
+        out.extend(contexts(e).unwrap_or_default());
+        rest = post;
+    }
+    out
+}
+
 /// The context of every path in `src`, lowercased (`github`, `secrets`, ...), read or not: GitHub checks each against
 /// the place of the expression.
 pub fn contexts(src: &str) -> Result<Vec<String>, String> {
@@ -446,7 +466,7 @@ pub fn interpolate_warn(s: &str, ctx: &Ctx, warn: &mut Vec<String>) -> Result<St
 }
 
 /// `interpolate_warn`, noting as well in `unknown` every value the text read that GitHub may have otherwise, as
-/// `eval_value` does. Each such `github` field, substituted as lkc has it (null, so `''`), is said in `warn` too:
+/// `eval_value` does. Each such field, substituted as lkc has it (null, so `''`), is said in `warn` too:
 /// `github.event.number is unknown here; substituted ''` (a missing secret already says `secret X was empty`).
 pub fn interpolate_known(s: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &mut Vec<String>) -> Result<String, String> {
     let (mut out, mut rest) = (String::new(), s);
@@ -455,8 +475,8 @@ pub fn interpolate_known(s: &str, ctx: &Ctx, warn: &mut Vec<String>, unknown: &m
         let mut read = vec![];
         out += &text(&eval_value(e, ctx, warn, &mut read)?);
         for r in read {
-            if let Some(p) = r.strip_suffix(" is null here") {
-                let w = format!("{p} is unknown here; substituted ''");
+            if !r.starts_with("secret ") {
+                let w = format!("{} is unknown here; substituted ''", r.split(' ').next().unwrap_or(""));
                 if !warn.contains(&w) {
                     warn.push(w);
                 }
