@@ -420,6 +420,40 @@ fn gate_refuses_a_symlinked_file_in_looka() {
 }
 
 #[test]
+fn gate_refusal_lets_a_looping_stop_hook_end() {
+    // exit 2 from a Stop hook makes Claude Code continue; already re-run after a block, the refusal must let it stop
+    let dir = scratch("rs-app");
+    let outside = std::env::temp_dir().join(format!("looka-test-{}-stop-loop-target", std::process::id()));
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join(".looka")).unwrap();
+    let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]);
+    let lib = dir.join("src/lib.rs");
+    std::fs::write(&lib, std::fs::read_to_string(&lib).unwrap() + "\n// harmless\n").unwrap();
+    let stop = |active: bool| {
+        use std::io::Write;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_lkc")).args(["gate", "--hook", "claude"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(serde_json::json!({"session_id": "s", "cwd": dir, "stop_hook_active": active}).to_string().as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let (code, err) = stop(false);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains(".looka is a symlink"), "{err}");
+    let (code, err) = stop(true);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains(".looka is a symlink"), "{err}");
+    let o = Command::new(env!("CARGO_BIN_EXE_lkc")).args(["gate", "--hook", "git"]).current_dir(&dir).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "nothing written through the symlink");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
 fn verify_changed_ignores_prose_when_narrowing() {
     let dir = scratch("py-app");
     let root = dir.to_str().unwrap();
