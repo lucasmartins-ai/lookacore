@@ -615,6 +615,25 @@ fn steps_get_the_runner_files_temp_dir_and_refs() {
     done(&dir, &home);
 }
 
+/// On a Mac the workspace is streamed with the system's bsdtar, whose flags lkc passes: a GNU tar first on PATH
+/// (Homebrew's gnu-tar with its gnubin dir) would refuse them and leave every Docker leg not run.
+#[test]
+fn another_tar_first_on_path_does_not_break_docker_legs() {
+    use std::os::unix::fs::PermissionsExt;
+    if !cfg!(target_os = "macos") || !docker_up() {
+        println!("skipped: needs a macOS host and Docker");
+        return;
+    }
+    let (dir, home) = wf_repo("gnutar", "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: test -f .github/workflows/ci.yml\n");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("tar"), "#!/bin/sh\necho not this tar >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(bin.join("tar"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    all_pass(&dir, &home, "HEAD", &[("PATH", &path)]);
+    done(&dir, &home);
+}
+
 /// What a run must leave as it was in the source repo: HEAD, refs, objects, local config, the shallow file, the index.
 fn repo_state(dir: &Path) -> (String, Vec<u8>) {
     let out = |args: &[&str]| String::from_utf8_lossy(&Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().stdout).into_owned();

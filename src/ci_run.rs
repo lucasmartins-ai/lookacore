@@ -350,10 +350,11 @@ const IN_CONTAINER: &str = "git update-index -q --refresh 2>/dev/null || :";
 /// `tar -c | docker exec -i <c> tar -x` from `dir` into `/work`: the files root's and without macOS metadata (`._*`
 /// files, xattrs), as on a runner.
 fn stream(dir: &Path, c: &str) -> Result<(), String> {
-    let mut tar = Command::new("tar");
+    // the system's bsdtar on a Mac, whose flags these are: a GNU tar first on PATH would refuse them
+    let mut tar = Command::new(if cfg!(target_os = "macos") { "/usr/bin/tar" } else { "tar" });
     tar.arg("-C").arg(dir).env("COPYFILE_DISABLE", "1");
     if cfg!(target_os = "macos") {
-        tar.args(["--no-xattrs", "--no-mac-metadata"]); // bsdtar's; GNU tar stores neither by default
+        tar.args(["--no-xattrs", "--no-mac-metadata"]); // GNU tar stores neither by default
     }
     let mut tar = tar.args(["-cf", "-", "."]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("tar: {e}"))?;
     let x = Command::new("docker").args(["exec", "-i", c, "tar", "-x", "--no-same-owner", "-C", "/work"]).stdin(tar.stdout.take().ok_or("tar: no stdout")?).output();
