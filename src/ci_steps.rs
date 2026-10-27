@@ -77,7 +77,8 @@ struct Carried {
 impl Carried {
     /// A step's env, as GitHub's runner orders it: its defaults, the workflow's and job's `env:`, then `$GITHUB_ENV`
     /// (`carried`), then the step's own `env:` (`own_keys`), which nothing carried overrides. `env` is the planned one,
-    /// all three levels merged. `$GITHUB_PATH` entries go in front of PATH, the latest first.
+    /// all three levels merged. `$GITHUB_PATH` entries go in front of PATH, the latest first: the step's own PATH when
+    /// its env has one, else the host's.
     #[allow(clippy::too_many_arguments)]
     fn env_for(&self, host: &dyn Host, leg: &Leg, sha: &str, n: usize, carried: &BTreeMap<String, String>, env: &Map<String, Value>, own_keys: &[String]) -> BTreeMap<String, String> {
         let [ws, os, arch, gh, temp] = host.runner();
@@ -87,8 +88,11 @@ impl Carried {
         let mut e: BTreeMap<String, String> = defaults.map(|(k, v)| (k.to_string(), v.to_string())).into();
         e.extend(env.iter().map(|(k, v)| (k.clone(), expr::text(v))));
         e.extend(carried.iter().filter(|(k, _)| !own_keys.contains(k)).map(|(k, v)| (k.clone(), v.clone())));
+        // in front of the PATH the step has (its env's, at any level or from `$GITHUB_ENV`), else the host's, as the
+        // runner prepends them
         if !self.path.is_empty() {
-            e.insert("PATH".into(), self.path.iter().rev().chain([&self.base_path]).cloned().collect::<Vec<_>>().join(":"));
+            let base = e.get("PATH").unwrap_or(&self.base_path).clone();
+            e.insert("PATH".into(), self.path.iter().rev().chain([&base]).cloned().collect::<Vec<_>>().join(":"));
         }
         // nothing reads `$GITHUB_STEP_SUMMARY` or `$GITHUB_STATE` back: a step only needs somewhere to write them
         for (k, f) in [("GITHUB_ENV", "env"), ("GITHUB_PATH", "path"), ("GITHUB_OUTPUT", "output"), ("GITHUB_STEP_SUMMARY", "summary"), ("GITHUB_STATE", "state")] {

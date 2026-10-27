@@ -1098,6 +1098,29 @@ fn github_env_cannot_set_node_options() {
     done(&dir, &home);
 }
 
+/// `$GITHUB_PATH` entries go in front of the PATH the step itself has, its own `env: PATH` (or the job's, or the
+/// workflow's) when it sets one, else the host's, as GitHub's runner prepends them. The step env order holds too: its own
+/// over `$GITHUB_ENV` over the job's. On every kind of leg this host runs.
+#[test]
+fn github_path_goes_in_front_of_the_steps_own_path() {
+    let steps = "    env:\n      J: job\n      W: wf-or-job\n    steps:\n      - run: |\n          echo \"J=carried\" >> \"$GITHUB_ENV\"\n          echo \"S=carried\" >> \"$GITHUB_ENV\"\n          echo \"/opt/lkcrv/bin\" >> \"$GITHUB_PATH\"\n      - name: own env beats carried, carried beats job\n        env:\n          S: own\n        run: test \"$J\" = carried && test \"$S\" = own && test \"$W\" = wf-or-job && case \"$PATH\" in /opt/lkcrv/bin:*) ;; *) exit 9;; esac\n      - name: late step, same\n        env:\n          S: own2\n        if: env.S == 'own2' && env.J == 'carried'\n        run: test \"$S\" = own2 && test \"${{ env.S }}\" = own2 && test \"${{ env.J }}\" = carried && test \"$J\" = carried\n      - name: step env PATH with GITHUB_PATH\n        env:\n          PATH: /custom/bin:/usr/bin:/bin\n        run: echo \"$PATH\"; case \"$PATH\" in /opt/lkcrv/bin:/custom/bin:/usr/bin:/bin) ;; *) exit 8;; esac\n";
+    let mut jobs = vec![];
+    if docker_up() {
+        jobs.push(format!("  linux:\n    runs-on: ubuntu-latest\n{steps}"));
+    }
+    if cfg!(target_os = "macos") {
+        jobs.push(format!("  mac:\n    runs-on: macos-latest\n{steps}"));
+    }
+    if jobs.is_empty() {
+        return println!("skipped: neither Docker nor a macOS host");
+    }
+    let (dir, home) = wf_repo("ghpath", &format!("on: pull_request\njobs:\n{}", jobs.concat()));
+    let (code, v) = ci_json(&dir, &home, &[]);
+    let statuses: Vec<Vec<Value>> = v["legs"].as_array().unwrap().iter().map(|l| l["steps"].as_array().unwrap().iter().map(|s| s["status"].clone()).collect()).collect();
+    assert_eq!((code, statuses), (0, vec![vec![json!("passed"); 4]; jobs.len()]), "{v}");
+    done(&dir, &home);
+}
+
 /// Names in `tmp` that start `lkc-ci-<pid>-`: what run `pid` left there.
 fn left_by(tmp: &Path, pid: u32) -> Vec<String> {
     let prefix = format!("lkc-ci-{pid}-");
