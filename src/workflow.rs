@@ -201,11 +201,18 @@ pub fn step_lines(src: &str, job: &str) -> Vec<usize> {
 
 // ---- planning ----
 
+/// Whether a push to a PR runs the workflow: `pull_request` with no `types:` (GitHub's default `opened`, `synchronize`,
+/// `reopened`), or with one of those in it. A `types: [closed]` teardown doesn't run.
 fn triggers_pr(on: &Value) -> bool {
+    let push = |t: &Value| t.as_str().is_some_and(|t| matches!(t, "opened" | "synchronize" | "reopened"));
     match on {
         Value::String(s) => s == "pull_request",
         Value::Array(a) => a.iter().any(|v| v == "pull_request"),
-        Value::Object(m) => m.contains_key("pull_request"),
+        Value::Object(m) => m.get("pull_request").is_some_and(|pr| match &pr["types"] {
+            Value::Null => true,
+            Value::Array(a) => a.iter().any(push),
+            t => push(t),
+        }),
         _ => false,
     }
 }
@@ -729,6 +736,19 @@ mod tests {
         assert_eq!((l[0].id.as_str(), l[0].job.as_str(), l[0].job_line), ("test", "test", 7));
         assert_eq!(l[0].workflow, ".github/workflows/ci.yml");
         assert_eq!((l[0].at, l[0].runs_on.as_str(), l[0].timeout_min), (Where::Docker, "ubuntu-latest", 15));
+    }
+
+    /// A PR push runs a workflow only for the `opened`, `synchronize` or `reopened` types (GitHub's default when there
+    /// is no `types:`); a `types: [closed]` teardown doesn't run.
+    #[test]
+    fn pull_request_types_decide_whether_a_workflow_runs() {
+        let wf = |on: &str| plan_of(&format!("on:\n  pull_request:\n{on}jobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: a\n"));
+        assert!(wf("    types: [closed]\n").is_empty(), "a teardown workflow");
+        assert!(wf("    types: closed\n").is_empty());
+        assert_eq!(wf("    types: [opened, labeled]\n").len(), 1);
+        assert_eq!(wf("    types:\n      - synchronize\n").len(), 1);
+        assert_eq!(wf("    branches: [main]\n").len(), 1, "no types: the default ones");
+        assert_eq!(wf("").len(), 1);
     }
 
     #[test]
