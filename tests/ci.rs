@@ -1269,15 +1269,15 @@ fn ci_rev_needs_a_value() {
 // ---- the container engine: which one, colima's `lkc` profile on demand, its idle stop, the CPU cap ----
 
 /// Plays a Docker CLI: logs `<DOCKER_HOST, or ctx>|<args>` to `$HOME/docker.log`; `info` answers (4 CPUs) only at the
-/// `DOCKER_HOST` `$FAKE_DOCKER_UP` names (`ctx`: none set); `ps` prints `$HOME/docker.ps`; every other call plays along,
-/// so a leg passes.
+/// `DOCKER_HOST` `$FAKE_DOCKER_UP` names (`ctx`: none set); `ps` prints `$HOME/docker.ps`; a step takes 10 s while
+/// `$HOME/docker.slow` exists; every other call plays along, so a leg passes.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "${DOCKER_HOST:-ctx}|$*" >> "$HOME/docker.log"
 case "$1" in
   info) [ "${DOCKER_HOST:-ctx}" = "$FAKE_DOCKER_UP" ] && echo 4 && exit 0; echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;
   run) echo c0ffee ;;
   ps) cat "$HOME/docker.ps" 2>/dev/null ;;
-  exec) case " $* " in *" -i "*) cat >/dev/null ;; *" printenv PATH "*) echo /usr/bin:/bin ;; esac ;;
+  exec) case " $* " in *" -i "*) cat >/dev/null ;; *" printenv PATH "*) echo /usr/bin:/bin ;; *" bash -e "*) [ -e "$HOME/docker.slow" ] && sleep 10 ;; esac ;;
 esac
 exit 0
 "#;
@@ -1330,7 +1330,7 @@ fn cores() -> usize {
 }
 
 /// Whether `f` holds within 10 s: what a detached process does is polled for.
-fn eventually(f: impl Fn() -> bool) -> bool {
+fn eventually(mut f: impl FnMut() -> bool) -> bool {
     (0..100).any(|_| {
         let ok = f();
         if !ok {
@@ -1388,7 +1388,7 @@ fn colima_lkc_starts_on_demand_and_stops_when_idle() {
     assert_eq!(first, "ctx|info --format {{.NCPU}}", "the current context first");
     assert!(rest.lines().all(|l| l.starts_with(&format!("{sock}|"))), "{docker}");
     assert!(eventually(|| log(&home, "colima.log").ends_with("stop -p lkc\n")), "the reaper did not stop it: {}", log(&home, "colima.log"));
-    assert!(log(&home, "docker.log").contains(&format!("{sock}|ps -q --filter label=lkc.ci")), "it asked the engine for lkc's containers");
+    assert!(log(&home, "docker.log").contains(&format!("{sock}|ps --filter label=lkc.ci --format")), "it asked the engine for lkc's containers");
     let cache = std::fs::symlink_metadata(home.join(".cache/lkc")).unwrap();
     assert_eq!((cache.is_dir(), cache.permissions().mode() & 0o777), (true, 0o700));
     assert!(home.join(".cache/lkc/engine.stamp").is_file());
@@ -1467,32 +1467,80 @@ fn a_bad_cpu_or_engine_knob_exits_2_before_anything_runs() {
     }
 }
 
-/// `lkc ci-reap`, which a run that used colima's `lkc` profile leaves behind, stops the profile only when no run holds
-/// the stamp and the engine runs no `lkc.ci` container. It is no command `lkc help` lists.
+/// `flock(op)` on `path`, which must exist; whether it was granted.
+fn flock(path: &Path, op: i32) -> Option<std::fs::File> {
+    let f = std::fs::File::open(path).ok()?;
+    // SAFETY: flock(2) on a file this test holds open
+    (unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&f), op) } == 0).then_some(f)
+}
+
+/// `lkc ci-reap`, which a run leaves once it uses colima's `lkc` profile: one lives at a time, it stops the profile only
+/// when no run holds the stamp and no lkc run's container runs there (one a killed run left doesn't count), and it
+/// re-arms until then rather than quit. It is no command `lkc help` lists.
 #[test]
 fn the_reaper_stops_lkc_only_when_nothing_uses_it() {
+    use std::time::{Duration, Instant};
     let (dir, home, path) = engine_repo("reap", true);
     std::fs::write(home.join("colima.up"), "").unwrap();
     let stamp = home.join(".cache/lkc/engine.stamp");
     std::fs::create_dir_all(stamp.parent().unwrap()).unwrap();
     std::fs::write(&stamp, "").unwrap();
-    let reap = || {
-        let o = Command::new(env!("CARGO_BIN_EXE_lkc")).arg("ci-reap").env("HOME", &home).env("PATH", &path).env("LKC_ENGINE_IDLE_MIN", "0").output().unwrap();
-        assert!(o.status.success(), "{o:?}");
-        log(&home, "colima.log").contains("stop -p lkc")
+    let reaper = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_lkc"));
+        c.arg("ci-reap").env("HOME", &home).env("PATH", &path).env("LKC_ENGINE_IDLE_MIN", "0").stdout(Stdio::null()).stderr(Stdio::null());
+        c
     };
-    std::fs::write(home.join("docker.ps"), "c0ffee\n").unwrap();
-    assert!(!reap(), "an lkc.ci container runs");
-    assert!(log(&home, "docker.log").contains(&format!("unix://{}/colima.sock|ps -q --filter label=lkc.ci", home.display())), "{}", log(&home, "docker.log"));
+    let stopped = || log(&home, "colima.log").contains("stop -p lkc");
+    // a container of an lkc that still runs: this test's pid stands in
+    std::fs::write(home.join("docker.ps"), format!("{}\n", std::process::id())).unwrap();
+    let mut first = reaper().spawn().unwrap();
+    let lock = home.join(".cache/lkc/reaper.lock");
+    assert!(eventually(|| lock.exists() && flock(&lock, libc::LOCK_EX | libc::LOCK_NB).is_none()), "the reaper holds its lock");
+    let t = Instant::now();
+    assert!(reaper().status().unwrap().success());
+    assert!(t.elapsed() < Duration::from_secs(1), "a second reaper exits at once: {:?}", t.elapsed());
+    let ps = format!("unix://{}/colima.sock|ps --filter label=lkc.ci --format", home.display());
+    assert!(eventually(|| log(&home, "docker.log").matches(&ps).count() >= 2), "it re-arms: {}", log(&home, "docker.log"));
+    assert!(!stopped() && first.try_wait().unwrap().is_none(), "an lkc run's container runs");
+    let held = flock(&stamp, libc::LOCK_SH).unwrap();
     std::fs::remove_file(home.join("docker.ps")).unwrap();
-    {
-        let held = std::fs::File::open(&stamp).unwrap();
-        // SAFETY: flock(2) on a file this test holds open
-        assert_eq!(unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&held), libc::LOCK_SH) }, 0);
-        assert!(!reap(), "a run holds the stamp");
-    }
-    assert!(reap(), "nothing uses it");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!stopped() && first.try_wait().unwrap().is_none(), "a run holds the stamp");
+    drop(held);
+    let dead = {
+        let mut c = Command::new("true").spawn().unwrap();
+        c.wait().unwrap();
+        c.id()
+    };
+    std::fs::write(home.join("docker.ps"), format!("{dead}\n")).unwrap();
+    assert!(eventually(stopped), "a killed run's container: nothing uses the engine");
+    assert!(eventually(|| first.try_wait().unwrap().is_some()), "it exits once it stopped the profile");
     let help = Command::new(env!("CARGO_BIN_EXE_lkc")).arg("help").output().unwrap();
     assert!(!String::from_utf8_lossy(&help.stdout).contains("ci-reap"));
+    done(&dir, &home);
+}
+
+/// A run stopped by Ctrl-C mid-step still leaves a reaper, spawned when the run chose colima's profile; the container
+/// it left running doesn't keep the engine up once its lkc is gone.
+#[test]
+fn a_run_stopped_by_ctrl_c_still_leaves_a_reaper() {
+    use std::os::unix::process::ExitStatusExt;
+    let (dir, home, path) = engine_repo("engsigint", true);
+    for f in ["colima.made", "colima.up", "docker.slow"] {
+        std::fs::write(home.join(f), "").unwrap();
+    }
+    let sock = format!("unix://{}/colima.sock", home.display());
+    let mut c = Command::new(env!("CARGO_BIN_EXE_lkc"));
+    c.args(["ci", "--json"]).current_dir(&dir).env("HOME", &home).env("PATH", &path).env("FAKE_DOCKER_UP", &sock).env("LKC_ENGINE_IDLE_MIN", "0");
+    for k in ["DOCKER_HOST", "DOCKER_CONTEXT", "LKC_CI_CPUS", "LKC_ENGINE_CPUS", "LKC_ENGINE_MEMORY_GIB"] {
+        c.env_remove(k);
+    }
+    let mut lkc = c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    assert!(eventually(|| log(&home, "docker.log").contains(" bash -e ")), "the step started: {}", log(&home, "docker.log"));
+    std::fs::write(home.join("docker.ps"), format!("{}\n", lkc.id())).unwrap(); // the leg's container, as docker ps lists it
+    // SAFETY: a signal to the child this test started
+    unsafe { libc::kill(lkc.id() as i32, libc::SIGINT) };
+    assert_eq!(lkc.wait().unwrap().signal(), Some(libc::SIGINT));
+    assert!(eventually(|| log(&home, "colima.log").contains("stop -p lkc")), "no reaper stopped it: {}", log(&home, "colima.log"));
     done(&dir, &home);
 }

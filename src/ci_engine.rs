@@ -1,7 +1,7 @@
 //! The container engine `lkc ci` runs its Docker legs on, resolved only when a leg needs one, first that applies:
 //! `DOCKER_HOST` as set; the current docker context when it answers (Docker Desktop open); colima's `lkc` profile,
-//! started on demand without becoming the docker context. A run that used that profile leaves a detached reaper
-//! (`lkc ci-reap`) that stops it once idle. Plus the `--cpus` cap of every container a leg starts.
+//! started on demand without becoming the docker context. A run that uses that profile leaves a detached reaper
+//! (`lkc ci-reap`, one at a time) that stops it once idle. Plus the `--cpus` cap of every container a leg starts.
 
 use crate::ci_run;
 use std::fs::File;
@@ -52,11 +52,37 @@ fn cpus(given: Option<f64>, host: usize, engine: Option<f64>) -> f64 {
     engine.map_or(n, |e| n.min(e))
 }
 
-/// The reaper's call: stop the profile when no run holds the stamp (`busy`), the last run ended (`stamped`) over `idle`
-/// before `now`, and the engine runs no `lkc.ci` container (`docker ps -q` said nothing). Anything it can't tell is a no.
-fn idle_now(now: SystemTime, stamped: Option<SystemTime>, idle: Duration, busy: bool, lkc_containers: Option<&str>) -> bool {
-    let old = stamped.and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age > idle);
-    !busy && old && lkc_containers.is_some_and(|ids| ids.trim().is_empty())
+/// What the reaper does after a look.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Stop,
+    /// look again after this long
+    Wait(Duration),
+    Quit,
+}
+
+/// The reaper's call at `now`: stop the profile when no run holds the stamp (`busy`), the last run ended (`stamped`)
+/// over `idle` ago, and no lkc run's container runs there (`in_use`: `None` when the profile is down, `Some(true)` too
+/// when docker ps failed). Anything else re-arms it: for the rest of `idle` after a fresh stamp, else a full `idle`. It
+/// quits when there is no stamp to go by, or the profile is down and no run is starting it.
+fn next(now: SystemTime, stamped: Option<SystemTime>, idle: Duration, busy: bool, in_use: Option<bool>) -> Next {
+    let Some(stamped) = stamped else { return Next::Quit };
+    if busy {
+        return Next::Wait(idle);
+    }
+    let Some(in_use) = in_use else { return Next::Quit };
+    match now.duration_since(stamped) {
+        Ok(age) if age <= idle => Next::Wait(idle - age),
+        Ok(_) if !in_use => Next::Stop,
+        _ => Next::Wait(idle), // in use, or a stamp from the future
+    }
+}
+
+/// Whether an `lkc.ci` container listed by its `lkc.ci.pid` labels, one per line, belongs to an lkc that still runs. A
+/// killed run's containers are not in use (the next run sweeps them); one with no pid to read is.
+// ponytail: a killed run's pid that another process took counts as in use, keeping the engine up until it exits
+fn in_use(pids: &str) -> bool {
+    pids.lines().any(|p| p.trim().parse::<i32>().map_or(true, |_| ci_run::alive(p)))
 }
 
 const PROFILE: &str = "lkc";
@@ -139,95 +165,112 @@ fn flock(f: &File, op: libc::c_int) -> bool {
     unsafe { libc::flock(f.as_raw_fd(), op) == 0 }
 }
 
-/// A run's hold on the engine, from before it is resolved until the run ends. Its shared lock on the stamp tells a
-/// reaper a run is in progress. Dropped, it touches the stamp, releases it, and when the run used (or tried to start)
-/// the `lkc` profile leaves a detached `lkc ci-reap` behind.
-pub struct Hold {
-    stamp: Option<File>,
-    colima: bool,
-}
+/// A run's hold on the engine, from before it is resolved until the run ends: its shared lock on the stamp tells the
+/// reaper a run is in progress. Dropped, it touches the stamp and releases it.
+pub struct Hold(Option<File>);
 
 impl Hold {
     /// The engine for this run's Docker legs, `DOCKER_HOST` set in this process for every docker call when lkc chose
     /// it, and the `--cpus` cap of each container set; or why there is none, which starts "docker is not running".
     pub fn engine(s: &Settings) -> Result<Hold, String> {
-        // blocks while a reaper stops the profile (2 min at most); then this run finds it stopped and starts it
+        // blocks while the reaper stops the profile (2 min at most); then this run finds it stopped and starts it
         let stamp = cache_file("engine.stamp", true).filter(|f| flock(f, libc::LOCK_SH));
         if let Some(f) = &stamp {
             let _ = f.set_modified(SystemTime::now());
         }
-        let mut hold = Hold { stamp, colima: false };
-        let ncpu = hold.resolve(s)?;
+        let hold = Hold(stamp);
+        let ncpu = resolve(s)?;
         let _ = ci_run::CPUS.set(cpus(s.ci_cpus, cores(), ncpu).to_string());
         Ok(hold)
-    }
-
-    /// The engine's CPU count, if `docker info` says.
-    fn resolve(&mut self, s: &Settings) -> Result<Option<f64>, String> {
-        let info = || ci_run::docker(&["info", "--format", "{{.NCPU}}"]).map(|n| n.trim().parse().ok().filter(|n: &f64| *n > 0.0));
-        let down = |e: String| format!("docker is not running: {e}");
-        if std::env::var_os("DOCKER_HOST").is_some_and(|h| !h.is_empty()) {
-            return info().map_err(down); // the user's choice, as it is
-        }
-        let ctx = match info() {
-            Ok(n) => return Ok(n),
-            Err(e) => e,
-        };
-        let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("colima").is_file()));
-        if !on_path {
-            return Err(down(format!("{ctx}; start Docker Desktop, or install colima (brew install colima)")));
-        }
-        self.colima = true;
-        // a second run waits for the first's start, then finds the profile up
-        let _starting = cache_file("engine.start", true).filter(|f| flock(f, libc::LOCK_EX));
-        let sock = match colima_socket() {
-            Some(sock) => sock,
-            None => {
-                start(s).map_err(down)?;
-                colima_socket().ok_or_else(|| down(format!("colima profile {PROFILE} has no docker socket")))?
-            }
-        };
-        std::env::set_var("DOCKER_HOST", sock); // before any leg's thread
-        info().map_err(down)
     }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        if let Some(f) = self.stamp.take() {
+        if let Some(f) = self.0.take() {
             let _ = f.set_modified(SystemTime::now()); // closing it releases the lock
         }
-        if !self.colima {
-            return;
-        }
-        let Ok(exe) = std::env::current_exe() else { return };
-        let mut c = Command::new(exe);
-        c.arg("ci-reap").current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        // SAFETY: setsid(2) is async-signal-safe. A session of its own: neither a terminal's hangup nor the hook's wait
-        // reaches it.
-        unsafe {
-            c.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        let _ = c.spawn(); // never waited for: it outlives this run
     }
 }
 
-/// `lkc ci-reap`: after LKC_ENGINE_IDLE_MIN, stops the `lkc` profile when `idle_now` says so. It holds the stamp's
-/// exclusive lock while it looks and stops, so a run that starts meanwhile waits for it, then starts the profile again.
-/// A bad knob (the `lkc ci` that spawned it refused it, so it was run by hand) does nothing.
+/// The engine's CPU count, if `docker info` says.
+fn resolve(s: &Settings) -> Result<Option<f64>, String> {
+    let info = || ci_run::docker(&["info", "--format", "{{.NCPU}}"]).map(|n| n.trim().parse().ok().filter(|n: &f64| *n > 0.0));
+    let down = |e: String| format!("docker is not running: {e}");
+    if std::env::var_os("DOCKER_HOST").is_some_and(|h| !h.is_empty()) {
+        return info().map_err(down); // the user's choice, as it is
+    }
+    let ctx = match info() {
+        Ok(n) => return Ok(n),
+        Err(e) => e,
+    };
+    let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("colima").is_file()));
+    if !on_path {
+        return Err(down(format!("{ctx}; start Docker Desktop, or install colima (brew install colima)")));
+    }
+    // now, not when the run ends: a run stopped by Ctrl-C, or a start past its deadline, still leaves one
+    spawn_reaper();
+    // a second run waits for the first's start, then finds the profile up
+    let _starting = cache_file("engine.start", true).filter(|f| flock(f, libc::LOCK_EX));
+    let sock = match colima_socket() {
+        Some(sock) => sock,
+        None => {
+            start(s).map_err(down)?;
+            colima_socket().ok_or_else(|| down(format!("colima profile {PROFILE} has no docker socket")))?
+        }
+    };
+    std::env::set_var("DOCKER_HOST", sock); // before any leg's thread
+    info().map_err(down)
+}
+
+/// A detached `lkc ci-reap`, never waited for: it outlives this run. One is already alive: this one quits at once.
+fn spawn_reaper() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut c = Command::new(exe);
+    c.arg("ci-reap").current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: setsid(2) is async-signal-safe. A session of its own: neither a terminal's Ctrl-C or hangup nor the hook's
+    // wait reaches it.
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let _ = c.spawn();
+}
+
+/// `lkc ci-reap`: looks every LKC_ENGINE_IDLE_MIN (or sooner, when the last run ended less than that ago) and stops the
+/// `lkc` profile once `next` says so. One lives at a time, holding `reaper.lock` until it exits. It holds the stamp's
+/// exclusive lock while it looks and stops, so a run that starts meanwhile waits, then starts the profile again and a
+/// new reaper; that is why it lets go of `reaper.lock` before the stamp. A bad knob (the `lkc ci` that spawned it
+/// refused it, so it was run by hand) does nothing.
 pub fn reap() {
     let Ok(s) = settings(|k| std::env::var(k).ok()) else { return };
-    std::thread::sleep(s.idle);
-    let Some(f) = cache_file("engine.stamp", false) else { return };
-    let busy = !flock(&f, libc::LOCK_EX | libc::LOCK_NB);
-    let stamped = f.metadata().and_then(|m| m.modified()).ok();
-    let Some(sock) = colima_socket() else { return }; // not running: nothing to stop
-    let ps = ci_run::feed(Command::new("docker").args(["ps", "-q", "--filter", "label=lkc.ci"]).env("DOCKER_HOST", sock), b"", Instant::now() + Duration::from_secs(30));
-    if idle_now(SystemTime::now(), stamped, s.idle, busy, ps.ok().as_deref()) {
-        let _ = until(Command::new("colima").args(["stop", "-p", PROFILE]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()), Instant::now() + Duration::from_secs(120));
+    let Some(me) = cache_file("reaper.lock", true).filter(|f| flock(f, libc::LOCK_EX | libc::LOCK_NB)) else { return };
+    let mut wait = s.idle;
+    loop {
+        // ponytail: 1 s at least, so LKC_ENGINE_IDLE_MIN=0 doesn't spin while a run holds the stamp
+        std::thread::sleep(wait.max(Duration::from_secs(1)));
+        let stamp = cache_file("engine.stamp", false);
+        let busy = stamp.as_ref().is_some_and(|f| !flock(f, libc::LOCK_EX | libc::LOCK_NB));
+        let stamped = stamp.as_ref().and_then(|f| f.metadata().and_then(|m| m.modified()).ok());
+        let containers = colima_socket().map(|sock| {
+            let mut ps = Command::new("docker");
+            ps.args(["ps", "--filter", "label=lkc.ci", "--format", "{{.Label \"lkc.ci.pid\"}}"]).env("DOCKER_HOST", sock);
+            ci_run::feed(&mut ps, b"", Instant::now() + Duration::from_secs(30)).map_or(true, |pids| in_use(&pids)) // unread: in use
+        });
+        match next(SystemTime::now(), stamped, s.idle, busy, containers) {
+            Next::Wait(d) => wait = d, // the stamp, and its lock, go here
+            Next::Stop => {
+                let _ = until(Command::new("colima").args(["stop", "-p", PROFILE]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()), Instant::now() + Duration::from_secs(120));
+                drop(me);
+                return;
+            }
+            Next::Quit => {
+                drop(me);
+                return;
+            }
+        }
     }
 }
 
@@ -265,21 +308,36 @@ mod tests {
         assert_eq!(cpus(Some(64.0), 10, Some(4.0)), 4.0);
     }
 
-    /// The reaper stops the profile only when the last run ended over `idle` ago, no run holds it now, and the engine
-    /// runs no `lkc.ci` container. Anything it can't tell is a no.
+    /// The reaper stops the profile only when no run holds the stamp, the last run ended over `idle` ago, and no lkc
+    /// run's container runs there. A fresh stamp re-arms it for the rest of `idle`; a run, a container or a docker ps
+    /// it can't read re-arms it for a full `idle`. It quits when the profile is down or there is no stamp.
     #[test]
-    fn the_reaper_stops_only_an_idle_engine() {
+    fn the_reaper_stops_an_idle_engine_and_rearms_otherwise() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
         let idle = Duration::from_secs(600);
         let ago = |s: u64| Some(now - Duration::from_secs(s));
-        assert!(idle_now(now, ago(601), idle, false, Some("")));
-        assert!(idle_now(now, ago(601), idle, false, Some("\n")), "docker ps's empty answer");
-        assert!(!idle_now(now, ago(599), idle, false, Some("")), "a run ended under 10 min ago");
-        assert!(!idle_now(now, ago(601), idle, true, Some("")), "a run holds it");
-        assert!(!idle_now(now, ago(601), idle, false, Some("c0ffee\n")), "an lkc.ci container runs");
-        assert!(!idle_now(now, ago(601), idle, false, None), "docker ps failed");
-        assert!(!idle_now(now, None, idle, false, Some("")), "no stamp");
-        assert!(!idle_now(now, Some(now + Duration::from_secs(5)), idle, false, Some("")), "a stamp from the future");
-        assert!(idle_now(now, ago(1), Duration::ZERO, false, Some("")), "LKC_ENGINE_IDLE_MIN=0");
+        assert_eq!(next(now, ago(601), idle, false, Some(false)), Next::Stop);
+        assert_eq!(next(now, ago(599), idle, false, Some(false)), Next::Wait(Duration::from_secs(1)), "a run ended under 10 min ago");
+        assert_eq!(next(now, ago(601), idle, true, Some(false)), Next::Wait(idle), "a run holds it");
+        assert_eq!(next(now, ago(601), idle, true, None), Next::Wait(idle), "a run holds it, the profile not up yet");
+        assert_eq!(next(now, ago(601), idle, false, Some(true)), Next::Wait(idle), "an lkc run's container, or docker ps failed");
+        assert_eq!(next(now, ago(601), idle, false, None), Next::Quit, "the profile is down");
+        assert_eq!(next(now, None, idle, false, Some(false)), Next::Quit, "no stamp");
+        assert_eq!(next(now, Some(now + Duration::from_secs(5)), idle, false, Some(false)), Next::Wait(idle), "a stamp from the future");
+        assert_eq!(next(now, ago(1), Duration::ZERO, false, Some(false)), Next::Stop, "LKC_ENGINE_IDLE_MIN=0");
+    }
+
+    /// An `lkc.ci` container is in use while the lkc that started it runs; one whose pid label can't be read counts too.
+    #[test]
+    fn a_container_is_in_use_while_its_lkc_runs() {
+        let dead = {
+            let mut c = Command::new("true").spawn().unwrap();
+            c.wait().unwrap();
+            c.id().to_string()
+        };
+        assert!(!in_use(""), "none");
+        assert!(!in_use(&format!("{dead}\n{dead}\n")), "orphans of a killed run");
+        assert!(in_use(&format!("{dead}\n{}\n", std::process::id())));
+        assert!(in_use("\n"), "a container with no pid label");
     }
 }

@@ -287,9 +287,9 @@ fn main() {
     3. colima's `lkc` profile, when colima is on PATH: started if it isn't running (3 min at most) with
        --activate=false, so your docker context stays; lkc's docker calls go to its socket
     4. none: not verified (exit 2)
-  A run that used the lkc profile leaves a detached process that stops it once no run has used it for
-  LKC_ENGINE_IDLE_MIN minutes and no lkc container runs there. Docker Desktop, other colima profiles and
-  a DOCKER_HOST of yours are never stopped.
+  A run that uses the lkc profile leaves a detached process (one at a time, even if the run is killed)
+  that stops it once no run has used it for LKC_ENGINE_IDLE_MIN minutes and no running lkc's container is
+  there. Docker Desktop, other colima profiles and a DOCKER_HOST of yours are never stopped.
 
   LKC_CI_CPUS            --cpus of each job and service container (default: half the host's cores, at
                          least 1; never over the engine's)
