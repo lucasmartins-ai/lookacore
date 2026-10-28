@@ -1,6 +1,7 @@
 mod assets;
 mod blender;
 mod ci;
+mod ci_engine;
 mod ci_native;
 mod ci_run;
 mod ci_steps;
@@ -67,6 +68,8 @@ usage: looka <command> [args] [--root DIR] [--json]
                               push: ubuntu-* legs in Docker, macos-* legs on this Mac, windows-* left to GitHub;
                               secrets from ~/.config/lkc/ci-secrets/<owner>/<name>.env (mode 0600),
                               vars from ~/.config/lkc/ci-vars/<owner>/<name>.env;
+                              Docker: DOCKER_HOST, else the current context, else colima's lkc profile,
+                              started on demand and stopped when idle (lkc ci --help);
                               exit 1 when a step fails, 2 when not verified
   diagnose                    parse compiler/test output from stdin
   mcp                         serve all of the above as MCP tools over stdio
@@ -275,7 +278,25 @@ fn main() {
         }
         Some("ci") => {
             // it runs the repo's workflow steps on this Mac: never on `--help` or a typo
-            const CI_USAGE: &str = "usage: lkc ci [--rev REV] [--json]\n  run the pull_request jobs of .github/workflows at REV (default HEAD) here, before a push\n";
+            const CI_USAGE: &str = "usage: lkc ci [--rev REV] [--json]
+  run the pull_request jobs of .github/workflows at REV (default HEAD) here, before a push
+
+  ubuntu-* jobs run in containers, on the first engine that applies (none is touched when no job needs one):
+    1. DOCKER_HOST, when set, as it is
+    2. the current docker context, when `docker info` answers (Docker Desktop open)
+    3. colima's `lkc` profile, when colima is on PATH: started if it isn't running (3 min at most) with
+       --activate=false, so your docker context stays; lkc's docker calls go to its socket
+    4. none: not verified (exit 2)
+  A run that used the lkc profile leaves a detached process that stops it once no run has used it for
+  LKC_ENGINE_IDLE_MIN minutes and no lkc container runs there. Docker Desktop, other colima profiles and
+  a DOCKER_HOST of yours are never stopped.
+
+  LKC_CI_CPUS            --cpus of each job and service container (default: half the host's cores, at
+                         least 1; never over the engine's)
+  LKC_ENGINE_CPUS        CPUs of a new lkc profile (default: half the host's cores, at least 2)
+  LKC_ENGINE_MEMORY_GIB  its memory (default 6); an existing profile keeps its size unless these are set
+  LKC_ENGINE_IDLE_MIN    minutes the lkc profile stays up after a run (default 10)
+";
             if flags.contains_key("help") || pos.iter().any(|p| p == "-h" || p == "--help") {
                 print!("{CI_USAGE}");
                 exit(0)
@@ -289,12 +310,21 @@ fn main() {
                 eprint!("lkc ci: --rev needs a revision\n{CI_USAGE}");
                 exit(2)
             }
-            let (c, r) = ci_native::run_all(&root, get("rev").as_deref().unwrap_or("HEAD"));
+            let engine = ci_engine::settings(|k| std::env::var(k).ok()).unwrap_or_else(|e| {
+                eprintln!("lkc ci: {e}");
+                exit(2)
+            });
+            let (c, r) = ci_native::run_all(&root, get("rev").as_deref().unwrap_or("HEAD"), &engine);
             code = c;
             if !json {
                 r.notes.iter().for_each(|n| eprintln!("lkc ci: {n}"));
             }
             fmt(json, &r, || ci_native::render(&root, &r))
+        }
+        // what a run that used colima's lkc profile leaves behind; no command for people, so not in USAGE
+        Some("ci-reap") => {
+            ci_engine::reap();
+            return;
         }
         Some("contracts") => {
             let c = contracts::contracts(&root, &detect::detect(&root));

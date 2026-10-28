@@ -1,6 +1,7 @@
 //! `lkc ci`: every leg of the repo's pull_request workflows at a rev, Linux ones in Docker (`ci_run`), macOS ones on
 //! this host in a temp dir, at most 2 at a time in `needs:` order; then one verdict as an exit code.
 
+use crate::ci_engine;
 use crate::ci_run::{self, LegResult, StepResult};
 use crate::ci_steps::{self, Host};
 use crate::expr;
@@ -439,7 +440,7 @@ fn schedule(root: &Path, sha: &str, legs: &[Leg], secrets: &Map<String, Value>) 
     done.into_iter().flatten().collect()
 }
 
-fn legs(root: &Path, rev: &str, report: &mut Report) -> Result<Vec<LegResult>, String> {
+fn legs(root: &Path, rev: &str, engine: &ci_engine::Settings, report: &mut Report) -> Result<Vec<LegResult>, String> {
     let (_, sha) = ci_run::commit(root, rev)?;
     report.rev = sha.clone();
     let secrets = secrets(root)?;
@@ -447,9 +448,8 @@ fn legs(root: &Path, rev: &str, report: &mut Report) -> Result<Vec<LegResult>, S
     if legs.is_empty() {
         return Err("no workflow runs on pull_request".into());
     }
-    if legs.iter().any(|l| l.at == Where::Docker) {
-        ci_run::docker(&["info", "--format", "{{.ServerVersion}}"]).map_err(|e| format!("docker is not running: {e}"))?;
-    }
+    // held until the legs are done; native and github-only runs never touch an engine
+    let _engine = legs.iter().any(|l| l.at == Where::Docker).then(|| ci_engine::Hold::engine(engine)).transpose()?;
     Ok(schedule(root, &sha, &legs, &secrets))
 }
 
@@ -472,13 +472,13 @@ fn verdict(r: &Report) -> i32 {
     }
 }
 
-/// Every leg at `rev`, and the verdict as an exit code.
-pub fn run_all(root: &Path, rev: &str) -> (i32, Report) {
+/// Every leg at `rev`, its Docker legs on the engine `engine` resolves, and the verdict as an exit code.
+pub fn run_all(root: &Path, rev: &str, engine: &ci_engine::Settings) -> (i32, Report) {
     let t = Instant::now();
     on_signals();
     sweep_tmp();
     let mut r = Report { rev: rev.to_string(), duration_ms: 0, legs: vec![], error: None, notes: vec![] };
-    match legs(root, rev, &mut r) {
+    match legs(root, rev, engine, &mut r) {
         Ok(legs) => r.legs = legs,
         Err(e) => r.error = Some(e),
     }

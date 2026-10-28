@@ -343,10 +343,22 @@ fn fake_gh(home: &Path, script: &str) {
     std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// `path` (or this process's PATH) behind `<home>/fakebin`, whose `gh` fails unless a test put another there.
+/// An executable `path` holding `text`.
+fn exe(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// `path` (or this process's PATH) behind `<home>/fakebin`, whose `gh` fails unless a test put another there, and
+/// whose `colima` always fails: no test starts a VM under its throwaway HOME.
 fn fake_path(home: &Path, path: Option<&str>) -> String {
     if !home.join("fakebin/gh").exists() {
         fake_gh(home, "exit 1\n");
+    }
+    if !home.join("fakebin/colima").exists() {
+        exe(&home.join("fakebin/colima"), "#!/bin/sh\necho 'colima: not in tests' >&2\nexit 1\n");
     }
     format!("{}:{}", home.join("fakebin").display(), path.map_or_else(|| std::env::var("PATH").unwrap_or_default(), str::to_string))
 }
@@ -1252,4 +1264,235 @@ fn ci_rev_needs_a_value() {
         assert_eq!((code, ran), (2, false), "{args:?}: {err}");
         assert!(err.starts_with("lkc ci: --rev needs a revision\n"), "{args:?}: {err}");
     }
+}
+
+// ---- the container engine: which one, colima's `lkc` profile on demand, its idle stop, the CPU cap ----
+
+/// Plays a Docker CLI: logs `<DOCKER_HOST, or ctx>|<args>` to `$HOME/docker.log`; `info` answers (4 CPUs) only at the
+/// `DOCKER_HOST` `$FAKE_DOCKER_UP` names (`ctx`: none set); `ps` prints `$HOME/docker.ps`; every other call plays along,
+/// so a leg passes.
+const FAKE_DOCKER: &str = r#"#!/bin/sh
+echo "${DOCKER_HOST:-ctx}|$*" >> "$HOME/docker.log"
+case "$1" in
+  info) [ "${DOCKER_HOST:-ctx}" = "$FAKE_DOCKER_UP" ] && echo 4 && exit 0; echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;
+  run) echo c0ffee ;;
+  ps) cat "$HOME/docker.ps" 2>/dev/null ;;
+  exec) case " $* " in *" -i "*) cat >/dev/null ;; *" printenv PATH "*) echo /usr/bin:/bin ;; esac ;;
+esac
+exit 0
+"#;
+
+/// Plays colima: logs its args to `$HOME/colima.log`. The `lkc` profile runs while `$HOME/colima.up` exists (its socket
+/// `unix://$HOME/colima.sock`), exists while `$HOME/colima.made` does, and fails to start while `$HOME/colima.broken`
+/// does; a start takes 1 s while `$HOME/colima.slow` exists.
+const FAKE_COLIMA: &str = r#"#!/bin/sh
+echo "$*" >> "$HOME/colima.log"
+case "$1" in
+  status) [ -e "$HOME/colima.up" ] || { echo 'level=fatal msg="colima [profile=lkc] is not running"' >&2; exit 1; }
+    echo "{\"display_name\":\"lkc\",\"runtime\":\"docker\",\"docker_socket\":\"unix://$HOME/colima.sock\",\"cpu\":4}" ;;
+  list) [ -e "$HOME/colima.made" ] || exit 1; echo '{"name":"lkc","status":"Stopped"}' ;;
+  start) [ -e "$HOME/colima.slow" ] && sleep 1
+    if [ -e "$HOME/colima.broken" ]; then echo 'level=info msg="starting colima"' >&2; echo 'level=fatal msg="error starting vm: boom"' >&2; exit 1; fi
+    touch "$HOME/colima.up" "$HOME/colima.made" ;;
+  stop) rm -f "$HOME/colima.up" ;;
+esac
+"#;
+
+/// A repo with one ubuntu leg, and the PATH `lkc ci` gets: `FAKE_DOCKER`, `FAKE_COLIMA` when `colima`, then the
+/// system's dirs only, so neither the real docker nor the real colima is reachable.
+fn engine_repo(name: &str, colima: bool) -> (PathBuf, PathBuf, String) {
+    let (dir, home) = wf_repo(name, "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n");
+    exe(&home.join("enginebin/docker"), FAKE_DOCKER);
+    if colima {
+        exe(&home.join("enginebin/colima"), FAKE_COLIMA);
+    }
+    (dir, home.clone(), format!("{}:/usr/bin:/bin", home.join("enginebin").display()))
+}
+
+/// `lkc ci --json` with HOME at `home`, PATH `path`, no DOCKER_HOST or lkc knob from this process, plus `env`:
+/// (exit code, stdout, stderr).
+fn engine_ci(dir: &Path, home: &Path, path: &str, env: &[(&str, &str)]) -> (i32, String, String) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_lkc"));
+    c.args(["ci", "--json"]).current_dir(dir).env("HOME", home).env("PATH", path);
+    for k in ["DOCKER_HOST", "DOCKER_CONTEXT", "LKC_CI_CPUS", "LKC_ENGINE_CPUS", "LKC_ENGINE_MEMORY_GIB", "LKC_ENGINE_IDLE_MIN"] {
+        c.env_remove(k);
+    }
+    let o = c.envs(env.iter().copied()).output().unwrap();
+    (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+fn log(home: &Path, name: &str) -> String {
+    std::fs::read_to_string(home.join(name)).unwrap_or_default()
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().unwrap().get()
+}
+
+/// Whether `f` holds within 10 s: what a detached process does is polled for.
+fn eventually(f: impl Fn() -> bool) -> bool {
+    (0..100).any(|_| {
+        let ok = f();
+        if !ok {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        ok
+    })
+}
+
+/// DOCKER_HOST, when set, is the engine as is: colima is never asked, and every docker call goes there. Each container
+/// gets `--cpus`, by default half the host's cores (at least 1), at most the engine's 4.
+#[test]
+fn docker_host_is_the_engine_as_is() {
+    let (dir, home, path) = engine_repo("enghost", true);
+    let (code, out, err) = engine_ci(&dir, &home, &path, &[("DOCKER_HOST", "unix:///x.sock"), ("FAKE_DOCKER_UP", "unix:///x.sock")]);
+    let docker = log(&home, "docker.log");
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(docker.lines().all(|l| l.starts_with("unix:///x.sock|")), "{docker}");
+    let run = docker.lines().find(|l| l.contains("|run -d ")).expect(&docker);
+    assert!(run.contains(&format!(" --cpus={} ", (cores() / 2).clamp(1, 4))), "{run}");
+    assert_eq!(log(&home, "colima.log"), "");
+    done(&dir, &home);
+}
+
+/// No DOCKER_HOST and a docker context that answers (Docker Desktop open): that is the engine, colima is never asked.
+/// LKC_CI_CPUS under the engine's count is the cap as given.
+#[test]
+fn a_docker_context_that_answers_is_the_engine() {
+    let (dir, home, path) = engine_repo("engctx", true);
+    let (code, out, err) = engine_ci(&dir, &home, &path, &[("FAKE_DOCKER_UP", "ctx"), ("LKC_CI_CPUS", "2.5")]);
+    let docker = log(&home, "docker.log");
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(docker.lines().all(|l| l.starts_with("ctx|")), "{docker}");
+    assert!(docker.lines().find(|l| l.contains("|run -d ")).is_some_and(|l| l.contains(" --cpus=2.5 ")), "{docker}");
+    assert_eq!(log(&home, "colima.log"), "");
+    done(&dir, &home);
+}
+
+/// No engine answers and colima is on PATH: its `lkc` profile is created at the default size without becoming the
+/// docker context (`--activate=false`), every docker call after that goes to its socket, and once the run is over a
+/// detached reaper stops it when idle (`LKC_ENGINE_IDLE_MIN=0`: at once).
+#[test]
+fn colima_lkc_starts_on_demand_and_stops_when_idle() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, home, path) = engine_repo("engcolima", true);
+    let sock = format!("unix://{}/colima.sock", home.display());
+    let (code, out, err) = engine_ci(&dir, &home, &path, &[("FAKE_DOCKER_UP", &sock), ("LKC_ENGINE_IDLE_MIN", "0")]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(err.matches("lkc: starting the local CI engine (colima profile lkc)\n").count(), 1, "{err}");
+    let start = format!("start -p lkc --cpus {} --memory 6 --disk 40 --activate=false", (cores() / 2).max(2));
+    let colima = log(&home, "colima.log");
+    assert_eq!(colima.lines().take(4).collect::<Vec<_>>(), ["status -p lkc --json", "list -p lkc --json", start.as_str(), "status -p lkc --json"], "{colima}");
+    let docker = log(&home, "docker.log");
+    let (first, rest) = docker.split_once('\n').unwrap();
+    assert_eq!(first, "ctx|info --format {{.NCPU}}", "the current context first");
+    assert!(rest.lines().all(|l| l.starts_with(&format!("{sock}|"))), "{docker}");
+    assert!(eventually(|| log(&home, "colima.log").ends_with("stop -p lkc\n")), "the reaper did not stop it: {}", log(&home, "colima.log"));
+    assert!(log(&home, "docker.log").contains(&format!("{sock}|ps -q --filter label=lkc.ci")), "it asked the engine for lkc's containers");
+    let cache = std::fs::symlink_metadata(home.join(".cache/lkc")).unwrap();
+    assert_eq!((cache.is_dir(), cache.permissions().mode() & 0o777), (true, 0o700));
+    assert!(home.join(".cache/lkc/engine.stamp").is_file());
+    done(&dir, &home);
+}
+
+/// An `lkc` profile that exists keeps its saved size unless LKC_ENGINE_CPUS or LKC_ENGINE_MEMORY_GIB say otherwise; one
+/// already running is used as it is.
+#[test]
+fn an_existing_lkc_profile_keeps_its_size() {
+    type Case<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)], Option<&'a str>);
+    let cases: [Case; 3] = [
+        ("engmade", &["colima.made"], &[], Some("start -p lkc --activate=false")),
+        ("engresize", &["colima.made"], &[("LKC_ENGINE_CPUS", "3"), ("LKC_ENGINE_MEMORY_GIB", "2.5")], Some("start -p lkc --cpus 3 --memory 2.5 --activate=false")),
+        ("engup", &["colima.made", "colima.up"], &[], None),
+    ];
+    for (name, files, env, want) in cases {
+        let (dir, home, path) = engine_repo(name, true);
+        files.iter().for_each(|f| std::fs::write(home.join(f), "").unwrap());
+        let sock = format!("unix://{}/colima.sock", home.display());
+        let (code, out, err) = engine_ci(&dir, &home, &path, &[&[("FAKE_DOCKER_UP", sock.as_str()), ("LKC_ENGINE_IDLE_MIN", "0")][..], env].concat());
+        assert_eq!(code, 0, "{name}: {out}{err}");
+        let colima = log(&home, "colima.log");
+        let starts: Vec<&str> = colima.lines().filter(|l| l.starts_with("start")).collect();
+        assert_eq!(starts, want.into_iter().collect::<Vec<_>>(), "{name}: {colima}");
+        assert_eq!(err.contains("starting the local CI engine"), want.is_some(), "{name}: {err}");
+        done(&dir, &home);
+    }
+}
+
+/// Two runs that find the profile down at once start it once: the second waits for the first's start, then finds it up.
+#[test]
+fn concurrent_runs_start_colima_once() {
+    let (dir, home, path) = engine_repo("engtwice", true);
+    let (dir2, home2) = wf_repo("engtwice2", "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n");
+    std::fs::write(home.join("colima.slow"), "").unwrap();
+    let sock = format!("unix://{}/colima.sock", home.display());
+    // the reapers wait 6 s, past this test: a stop between the two runs would make the second start it again
+    let env = [("FAKE_DOCKER_UP", sock.as_str()), ("LKC_ENGINE_IDLE_MIN", "0.1")];
+    let codes: Vec<i32> = std::thread::scope(|s| [&dir, &dir2].map(|d| s.spawn(|| engine_ci(d, &home, &path, &env).0)).map(|h| h.join().unwrap()).to_vec());
+    assert_eq!(codes, [0, 0]);
+    let colima = log(&home, "colima.log");
+    assert_eq!(colima.lines().filter(|l| l.starts_with("start")).count(), 1, "{colima}");
+    done(&dir, &home);
+    done(&dir2, &home2);
+}
+
+/// No engine and no colima: not verified, saying what would fix it. A colima that fails to start: its last line.
+#[test]
+fn no_engine_is_not_verified_and_says_why() {
+    let (dir, home, path) = engine_repo("engnone", false);
+    let (code, out, _) = engine_ci(&dir, &home, &path, &[]);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((code, &v["legs"]), (2, &json!([])), "{v}");
+    assert_eq!(v["error"], json!("docker is not running: Cannot connect to the Docker daemon; start Docker Desktop, or install colima (brew install colima)"));
+    done(&dir, &home);
+    let (dir, home, path) = engine_repo("engbroken", true);
+    std::fs::write(home.join("colima.broken"), "").unwrap();
+    let (code, out, _) = engine_ci(&dir, &home, &path, &[("LKC_ENGINE_IDLE_MIN", "0")]);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((code, &v["legs"]), (2, &json!([])), "{v}");
+    assert_eq!(v["error"], json!("docker is not running: colima start -p lkc: level=fatal msg=\"error starting vm: boom\""));
+    done(&dir, &home);
+}
+
+/// A CPU or engine knob that is not a positive number stops `lkc ci` before anything runs, exit 2.
+#[test]
+fn a_bad_cpu_or_engine_knob_exits_2_before_anything_runs() {
+    for (i, (k, v)) in [("LKC_CI_CPUS", "0"), ("LKC_CI_CPUS", "two"), ("LKC_CI_CPUS", "inf"), ("LKC_ENGINE_CPUS", "1.5"), ("LKC_ENGINE_MEMORY_GIB", "-6"), ("LKC_ENGINE_IDLE_MIN", "soon")].into_iter().enumerate() {
+        let (dir, home, path) = engine_repo(&format!("engbad{i}"), true);
+        let (code, out, err) = engine_ci(&dir, &home, &path, &[("FAKE_DOCKER_UP", "ctx"), (k, v)]);
+        assert_eq!((code, out.as_str()), (2, ""), "{k}={v}: {err}");
+        assert!(err.starts_with(&format!("lkc ci: {k} must be ")) && err.contains(&format!("{v:?}")), "{k}={v}: {err}");
+        assert_eq!((log(&home, "docker.log"), dir.join(".looka/ci").exists()), (String::new(), false), "{k}={v}: something ran");
+        done(&dir, &home);
+    }
+}
+
+/// `lkc ci-reap`, which a run that used colima's `lkc` profile leaves behind, stops the profile only when no run holds
+/// the stamp and the engine runs no `lkc.ci` container. It is no command `lkc help` lists.
+#[test]
+fn the_reaper_stops_lkc_only_when_nothing_uses_it() {
+    let (dir, home, path) = engine_repo("reap", true);
+    std::fs::write(home.join("colima.up"), "").unwrap();
+    let stamp = home.join(".cache/lkc/engine.stamp");
+    std::fs::create_dir_all(stamp.parent().unwrap()).unwrap();
+    std::fs::write(&stamp, "").unwrap();
+    let reap = || {
+        let o = Command::new(env!("CARGO_BIN_EXE_lkc")).arg("ci-reap").env("HOME", &home).env("PATH", &path).env("LKC_ENGINE_IDLE_MIN", "0").output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        log(&home, "colima.log").contains("stop -p lkc")
+    };
+    std::fs::write(home.join("docker.ps"), "c0ffee\n").unwrap();
+    assert!(!reap(), "an lkc.ci container runs");
+    assert!(log(&home, "docker.log").contains(&format!("unix://{}/colima.sock|ps -q --filter label=lkc.ci", home.display())), "{}", log(&home, "docker.log"));
+    std::fs::remove_file(home.join("docker.ps")).unwrap();
+    {
+        let held = std::fs::File::open(&stamp).unwrap();
+        // SAFETY: flock(2) on a file this test holds open
+        assert_eq!(unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&held), libc::LOCK_SH) }, 0);
+        assert!(!reap(), "a run holds the stamp");
+    }
+    assert!(reap(), "nothing uses it");
+    let help = Command::new(env!("CARGO_BIN_EXE_lkc")).arg("help").output().unwrap();
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("ci-reap"));
+    done(&dir, &home);
 }

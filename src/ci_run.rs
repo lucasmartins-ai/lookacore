@@ -52,6 +52,14 @@ pub struct LegResult {
 /// Named volumes at each package manager's default cache dir, shared across repos: the stores are content-addressed.
 const CACHES: [&str; 4] = ["lkc-ci-npm:/root/.npm", "lkc-ci-pip:/root/.cache/pip", "lkc-ci-cargo:/usr/local/cargo/registry", "lkc-ci-go:/go/pkg/mod"];
 
+/// `--cpus` of every job and service container, set once the engine is known (`ci_engine`); unset, no cap.
+pub static CPUS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// `--cpus=<CPUS>`, when set.
+fn cpu_cap() -> Option<String> {
+    CPUS.get().map(|n| format!("--cpus={n}"))
+}
+
 pub fn where_str(w: Where) -> &'static str {
     match w {
         Where::Docker => "docker",
@@ -409,7 +417,7 @@ fn services(leg: &Leg, c: &str, labels: &[String], tmp: &Path, deadline: Instant
         let env: BTreeMap<String, String> = s.env.iter().map(|(k, v)| (k.clone(), expr::text(v))).collect();
         let f = EnvFile::new(tmp, &env)?;
         let mut cmd = Command::new("docker");
-        f.pass(cmd.args(["run", "-d", "--network", &net]).args(labels));
+        f.pass(cmd.args(["run", "-d", "--network", &net]).args(labels).args(cpu_cap()));
         if let Some(h) = &s.health {
             cmd.args(["--health-cmd", h, "--health-interval", "1s"]); // the planner keeps the command only
         }
@@ -430,7 +438,7 @@ fn setup(top: &Path, sha: &str, leg: &Leg, out: &mut LegResult, at: &Container, 
     let img = image(leg, top, sha, deadline).map_err(failed_in("image"))?;
     out.image = Some(img.clone());
     let mut run = Command::new("docker");
-    run.args(["run", "-d", "--name", c, "-w", "/work"]).args(labels);
+    run.args(["run", "-d", "--name", c, "-w", "/work"]).args(labels).args(cpu_cap());
     for v in CACHES {
         run.args(["-v", v]);
     }
