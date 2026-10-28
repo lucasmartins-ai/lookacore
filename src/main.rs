@@ -289,7 +289,8 @@ fn main() {
     4. none: not verified (exit 2)
   A run that uses the lkc profile leaves a detached process (one at a time, even if the run is killed)
   that stops it once no run has used it for LKC_ENGINE_IDLE_MIN minutes and no running lkc's container is
-  there. Docker Desktop, other colima profiles and a DOCKER_HOST of yours are never stopped.
+  there. It stops that profile only, never Docker Desktop or another colima profile. A DOCKER_HOST you set
+  is used as it is; if it points at the lkc profile, that profile is still stopped once idle.
 
   LKC_CI_CPUS            --cpus of each job and service container (default: half the host's cores, at
                          least 1; never over the engine's)

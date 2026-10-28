@@ -1283,14 +1283,15 @@ exit 0
 "#;
 
 /// Plays colima: logs its args to `$HOME/colima.log`. The `lkc` profile runs while `$HOME/colima.up` exists (its socket
-/// `unix://$HOME/colima.sock`), exists while `$HOME/colima.made` does, and fails to start while `$HOME/colima.broken`
-/// does; a start takes 1 s while `$HOME/colima.slow` exists.
+/// `unix://$HOME/colima.sock`), is listed beside `default` while `$HOME/colima.made` does, and fails to start while
+/// `$HOME/colima.broken` does; a start takes 1 s while `$HOME/colima.slow` exists; `list` fails while
+/// `$HOME/colima.listfails` does.
 const FAKE_COLIMA: &str = r#"#!/bin/sh
 echo "$*" >> "$HOME/colima.log"
 case "$1" in
   status) [ -e "$HOME/colima.up" ] || { echo 'level=fatal msg="colima [profile=lkc] is not running"' >&2; exit 1; }
     echo "{\"display_name\":\"lkc\",\"runtime\":\"docker\",\"docker_socket\":\"unix://$HOME/colima.sock\",\"cpu\":4}" ;;
-  list) [ -e "$HOME/colima.made" ] || exit 1; echo '{"name":"lkc","status":"Stopped"}' ;;
+  list) [ -e "$HOME/colima.listfails" ] && exit 1; echo '{"name":"default","status":"Stopped"}'; [ -e "$HOME/colima.made" ] && echo '{"name":"lkc","status":"Stopped"}'; exit 0 ;;
   start) [ -e "$HOME/colima.slow" ] && sleep 1
     if [ -e "$HOME/colima.broken" ]; then echo 'level=info msg="starting colima"' >&2; echo 'level=fatal msg="error starting vm: boom"' >&2; exit 1; fi
     touch "$HOME/colima.up" "$HOME/colima.made" ;;
@@ -1329,9 +1330,9 @@ fn cores() -> usize {
     std::thread::available_parallelism().unwrap().get()
 }
 
-/// Whether `f` holds within 10 s: what a detached process does is polled for.
+/// Whether `f` holds within 20 s: what a detached process does is polled for.
 fn eventually(mut f: impl FnMut() -> bool) -> bool {
-    (0..100).any(|_| {
+    (0..200).any(|_| {
         let ok = f();
         if !ok {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1382,11 +1383,11 @@ fn colima_lkc_starts_on_demand_and_stops_when_idle() {
     assert_eq!(err.matches("lkc: starting the local CI engine (colima profile lkc)\n").count(), 1, "{err}");
     let start = format!("start -p lkc --cpus {} --memory 6 --disk 40 --activate=false", (cores() / 2).max(2));
     let colima = log(&home, "colima.log");
-    assert_eq!(colima.lines().take(4).collect::<Vec<_>>(), ["status -p lkc --json", "list -p lkc --json", start.as_str(), "status -p lkc --json"], "{colima}");
+    assert_eq!(colima.lines().take(4).collect::<Vec<_>>(), ["status -p lkc --json", "list --json", start.as_str(), "status -p lkc --json"], "{colima}");
     let docker = log(&home, "docker.log");
-    let (first, rest) = docker.split_once('\n').unwrap();
-    assert_eq!(first, "ctx|info --format {{.NCPU}}", "the current context first");
-    assert!(rest.lines().all(|l| l.starts_with(&format!("{sock}|"))), "{docker}");
+    let lines: Vec<&str> = docker.lines().collect();
+    assert_eq!(lines[..2], ["ctx|--version", "ctx|info --format {{.NCPU}}"], "the CLI, then the current context first");
+    assert!(lines[2..].iter().all(|l| l.starts_with(&format!("{sock}|"))), "{docker}");
     assert!(eventually(|| log(&home, "colima.log").ends_with("stop -p lkc\n")), "the reaper did not stop it: {}", log(&home, "colima.log"));
     assert!(log(&home, "docker.log").contains(&format!("{sock}|ps --filter label=lkc.ci --format")), "it asked the engine for lkc's containers");
     let cache = std::fs::symlink_metadata(home.join(".cache/lkc")).unwrap();
@@ -1395,13 +1396,14 @@ fn colima_lkc_starts_on_demand_and_stops_when_idle() {
     done(&dir, &home);
 }
 
-/// An `lkc` profile that exists keeps its saved size unless LKC_ENGINE_CPUS or LKC_ENGINE_MEMORY_GIB say otherwise; one
-/// already running is used as it is.
+/// An `lkc` profile that exists keeps its saved size unless LKC_ENGINE_CPUS or LKC_ENGINE_MEMORY_GIB say otherwise, and so
+/// does one `colima list` can't tell about (failed or slow); one already running is used as it is.
 #[test]
 fn an_existing_lkc_profile_keeps_its_size() {
     type Case<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)], Option<&'a str>);
-    let cases: [Case; 3] = [
+    let cases: [Case; 4] = [
         ("engmade", &["colima.made"], &[], Some("start -p lkc --activate=false")),
+        ("englistfails", &["colima.listfails"], &[], Some("start -p lkc --activate=false")),
         ("engresize", &["colima.made"], &[("LKC_ENGINE_CPUS", "3"), ("LKC_ENGINE_MEMORY_GIB", "2.5")], Some("start -p lkc --cpus 3 --memory 2.5 --activate=false")),
         ("engup", &["colima.made", "colima.up"], &[], None),
     ];
@@ -1434,6 +1436,57 @@ fn concurrent_runs_start_colima_once() {
     assert_eq!(colima.lines().filter(|l| l.starts_with("start")).count(), 1, "{colima}");
     done(&dir, &home);
     done(&dir2, &home2);
+}
+
+/// No docker CLI (Docker Desktop uninstalled, its symlink left dangling): not verified, before colima is asked or a
+/// reaper spawned, since no engine could be used, and lkc could never see that a profile it started is idle.
+#[test]
+fn no_docker_cli_never_starts_colima() {
+    let (dir, home, path) = engine_repo("engnocli", true);
+    std::fs::remove_file(home.join("enginebin/docker")).unwrap();
+    std::os::unix::fs::symlink("/nonexistent/Docker.app/docker", home.join("enginebin/docker")).unwrap();
+    let (code, out, err) = engine_ci(&dir, &home, &path, &[("LKC_ENGINE_IDLE_MIN", "0")]);
+    let v: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
+    assert_eq!((code, &v["error"], &v["legs"]), (2, &json!("docker CLI not found (brew install docker)"), &json!([])), "{v}");
+    std::thread::sleep(std::time::Duration::from_millis(1500)); // a reaper would have asked colima by now
+    assert_eq!(log(&home, "colima.log"), "", "colima was asked, by the run or a reaper");
+    done(&dir, &home);
+}
+
+/// A `~/.cache/lkc` lkc can't hold its stamp in (here a symlink) leaves no reaper able to stop a profile: colima's is not
+/// used, and the run says why.
+#[test]
+fn colima_is_not_used_without_a_stamp_to_hold() {
+    let (dir, home, path) = engine_repo("engnostamp", true);
+    let elsewhere = home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::create_dir_all(home.join(".cache")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, home.join(".cache/lkc")).unwrap();
+    let (code, out, err) = engine_ci(&dir, &home, &path, &[("LKC_ENGINE_IDLE_MIN", "0")]);
+    let v: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
+    assert_eq!((code, &v["legs"]), (2, &json!([])), "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.starts_with("colima's lkc profile can't be used: lkc can't hold ") && e.contains("engine.stamp")), "{v}");
+    assert_eq!(log(&home, "colima.log"), "", "colima was asked");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "written through the link");
+    done(&dir, &home);
+}
+
+/// A reaper that can't ask the engine for its containers (no docker CLI) stops a stale profile anyway after a few looks
+/// in a row, rather than keep it up for good.
+#[test]
+fn the_reaper_stops_a_stale_profile_it_cant_ask() {
+    let (dir, home, path) = engine_repo("reapnocli", true);
+    std::fs::remove_file(home.join("enginebin/docker")).unwrap();
+    std::fs::write(home.join("colima.up"), "").unwrap();
+    std::fs::create_dir_all(home.join(".cache/lkc")).unwrap();
+    std::fs::write(home.join(".cache/lkc/engine.stamp"), "").unwrap();
+    let mut reaper = Command::new(env!("CARGO_BIN_EXE_lkc")).arg("ci-reap").env("HOME", &home).env("PATH", &path).env("LKC_ENGINE_IDLE_MIN", "0").spawn().unwrap();
+    let exited = eventually(|| reaper.try_wait().unwrap().is_some());
+    let _ = reaper.kill(); // a reaper that never stops would outlive the test
+    let colima = log(&home, "colima.log");
+    assert!(exited && colima.ends_with("stop -p lkc\n"), "{colima}");
+    assert_eq!(colima.matches("status -p lkc --json").count(), 5, "five looks first: {colima}");
+    done(&dir, &home);
 }
 
 /// No engine and no colima: not verified, saying what would fix it. A colima that fails to start: its last line.
