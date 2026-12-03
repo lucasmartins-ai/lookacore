@@ -13,7 +13,7 @@ use std::time::Duration;
 /// Hash of everything uncommitted (diff against HEAD, plus untracked files): equal before and after means
 /// nobody touched the tree. Covers deletions and config edits, which `impact::changes` does not list.
 fn fingerprint(root: &Path, files: &[String]) -> u64 {
-    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(root).args(args).output().map(|o| o.stdout).unwrap_or_default();
+    let git = |args: &[&str]| run::git_for(root).args(args).output().map(|o| o.stdout).unwrap_or_default();
     let mut h = DefaultHasher::new();
     // .looka/ holds this gate's own state and evidence: writing it must not count as a change
     git(&["diff", "HEAD", "--binary", "--", ".", ":(exclude).looka"]).hash(&mut h);
@@ -55,7 +55,7 @@ fn trust_file() -> Option<PathBuf> {
 /// never by prefix: a repo cloned inside a trusted one (a submodule, something the agent fetched) is not
 /// trusted with it, and no entry can cover a whole tree such as $HOME.
 fn repo_of(root: &Path) -> PathBuf {
-    let top = std::process::Command::new("git").arg("-C").arg(root).args(["rev-parse", "--show-toplevel"]).output().ok().filter(|o| o.status.success());
+    let top = run::git_for(root).args(["rev-parse", "--show-toplevel"]).output().ok().filter(|o| o.status.success());
     // raw bytes, minus exactly the one newline git appends: lossy UTF-8 or trimming every trailing newline would
     // map a dir named "repo\n" or one with invalid bytes onto a different, trusted repo
     let top = top.map(|o| {
@@ -116,7 +116,7 @@ pub fn gate(root: Option<PathBuf>, hook: &str, timeout: Duration, require_trust:
     // absolute: attribution strips the repo root from paths, which a relative "." never matches
     let root = std::fs::canonicalize(&root).unwrap_or(root);
     if require_trust && !trusted(&root) {
-        let repo = std::process::Command::new("git").arg("-C").arg(&root).args(["rev-parse", "--git-dir"]).output().is_ok_and(|o| o.status.success());
+        let repo = run::git_for(&root).args(["rev-parse", "--git-dir"]).output().is_ok_and(|o| o.status.success());
         if hook == "claude-start" && repo {
             let msg = "LookaCore: the verification gate is off in this repo until you trust it. Run `lkc trust` here to let it run this repo's typecheck, lint and test commands when the agent finishes.";
             println!("{}", json!({ "systemMessage": msg }));
@@ -280,9 +280,9 @@ pub fn init(root: &Path) -> String {
             out += ".gitignore: added .looka/ (gate state and evidence)\n";
         }
     }
-    let hooks_path = std::process::Command::new("git").arg("-C").arg(root).args(["config", "core.hooksPath"]).output();
+    let hooks_path = run::git_for(root).args(["config", "core.hooksPath"]).output();
     let custom = hooks_path.ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|p| !p.is_empty());
-    let git_dir = std::process::Command::new("git").arg("-C").arg(root).args(["rev-parse", "--git-dir"]).output();
+    let git_dir = run::git_for(root).args(["rev-parse", "--git-dir"]).output();
     match git_dir.ok().filter(|o| o.status.success()).map(|o| root.join(String::from_utf8_lossy(&o.stdout).trim())) {
         None => out += "git: not a repository, pre-commit hook skipped\n",
         Some(_) if custom.is_some() => {

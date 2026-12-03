@@ -385,7 +385,7 @@ fn attribute(root: &Path, map: &ProjectMap, results: &mut [Evidence], changed: &
             // tracked source under a `build/` or `dist/` dir must still count, or the gate fails open there.
             let ignored = |f: &str| {
                 crate::impact::generated(Path::new(f))
-                    && Command::new("git").arg("-C").arg(root.join(&e.component)).args(["check-ignore", "-q", "--", f]).status().is_ok_and(|s| s.success())
+                    && git_for(&root.join(&e.component)).args(["check-ignore", "-q", "--", f]).status().is_ok_and(|s| s.success())
             };
             x.preexisting = x.file.as_deref().is_some_and(ignored);
         }
@@ -472,8 +472,94 @@ fn rerun_alone(root: &Path, map: &ProjectMap, e: &mut Evidence, changed: &Change
     }
 }
 
-fn git_out(args: &[&str]) -> Result<String, String> {
-    let o = Command::new("git").args(args).output().map_err(|e| e.to_string())?;
+/// Repo-binding env vars git exports inside hooks (pre-commit, pre-push) and worktree invocations.
+const GIT_REPO_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+];
+
+/// Config env vars stripped on temporary baseline clones so caller `-c core.hooksPath=…` cannot fire hooks there.
+const GIT_CONFIG_ENV: &[&str] = &["GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
+
+/// A `git` command detached from all caller repo and config env vars (used for temporary baseline clones).
+fn git_isolated() -> Command {
+    let mut cmd = Command::new("git");
+    for k in GIT_REPO_ENV.iter().chain(GIT_CONFIG_ENV) {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
+fn canon_env_path(var: &str, base: &Path) -> Option<PathBuf> {
+    let raw = PathBuf::from(std::env::var_os(var)?);
+    let abs = if raw.is_absolute() { raw } else { base.join(raw) };
+    Some(fs::canonicalize(&abs).unwrap_or(abs))
+}
+
+/// Whether the process's `GIT_DIR` / `GIT_WORK_TREE` env belongs to `root` (normal hook in `root`,
+/// or a separate-git-dir worktree with no `.git` inside `root`), rather than a different repository.
+fn git_env_matches(root: &Path) -> bool {
+    let root_c = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let env_dir = canon_env_path("GIT_DIR", &root_c);
+    let env_wt = canon_env_path("GIT_WORK_TREE", &root_c);
+    if env_dir.is_none() && env_wt.is_none() {
+        return true;
+    }
+    let own = |flag: &str| {
+        git_isolated()
+            .arg("-C")
+            .arg(&root_c)
+            .args(["rev-parse", flag])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let p = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim_end_matches(['\r', '\n']));
+                fs::canonicalize(&p).unwrap_or(p)
+            })
+    };
+    let own_dir = own("--absolute-git-dir");
+    if env_dir.is_some() && own_dir == env_dir {
+        return true;
+    }
+    if let Some(wt) = &env_wt {
+        if root_c.starts_with(wt) {
+            // Keep separate-git-dir env unless `root` sits inside a stricter nested `.git` repo under `wt`.
+            let nested = own("--show-toplevel").is_some_and(|top| top.starts_with(wt) && top != *wt);
+            return !nested;
+        }
+        return false;
+    }
+    // `GIT_DIR` set without `GIT_WORK_TREE`: keep only when `root` has no `.git` of its own and is cwd.
+    own_dir.is_none() && std::env::current_dir().ok().and_then(|c| fs::canonicalize(c).ok()).is_some_and(|c| c == root_c)
+}
+
+/// A `git -C <root>` command that preserves hook/separate-git-dir env (`GIT_INDEX_FILE`, `GIT_DIR`,
+/// `GIT_WORK_TREE`) when it belongs to `root`, and strips foreign repo env vars when it does not.
+pub fn git_for(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    if !git_env_matches(root) {
+        for k in GIT_REPO_ENV {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.arg("-C").arg(root);
+    cmd
+}
+
+fn git_out(cmd: &mut Command, args: &[&str]) -> Result<String, String> {
+    let o = cmd.args(args).output().map_err(|e| e.to_string())?;
     if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
 }
 
@@ -488,11 +574,10 @@ struct BaseKey {
 
 impl BaseKey {
     fn new(root: &Path, map: &ProjectMap, base: Option<&str>) -> Result<Self, String> {
-        let r = root.to_str().ok_or("non-utf8 path")?;
         // the merge-base, not the ref's tip: a base branch that moved on must not explain away a failure the range added
         let head = match base {
-            Some(b) => git_out(&["-C", r, "merge-base", b, "HEAD"])?,
-            None => git_out(&["-C", r, "rev-parse", "HEAD"])?,
+            Some(b) => git_out(&mut git_for(root), &["merge-base", b, "HEAD"])?,
+            None => git_out(&mut git_for(root), &["rev-parse", "HEAD"])?,
         };
         // installed deps are shared with the baseline (symlinked), so they are part of the key
         let locks: Vec<u8> = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "Cargo.lock", "poetry.lock", "uv.lock", "requirements.txt", "go.sum"]
@@ -517,19 +602,29 @@ fn run_baselines(root: &Path, map: &ProjectMap, bk: &BaseKey, jobs: &[(String, S
     if jobs.is_empty() {
         return Ok(());
     }
-    let root_s = root.to_str().ok_or("non-utf8 path")?;
-    let top = fs::canonicalize(git_out(&["-C", root_s, "rev-parse", "--show-toplevel"])?).map_err(|e| e.to_string())?;
+    let top = fs::canonicalize(git_out(&mut git_for(root), &["rev-parse", "--show-toplevel"])?).map_err(|e| e.to_string())?;
+    let source_git_dir = {
+        let o = git_for(root).args(["rev-parse", "--absolute-git-dir"]).output().map_err(|e| e.to_string())?;
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+        }
+        let s = String::from_utf8_lossy(&o.stdout);
+        s.strip_suffix('\n').unwrap_or(&s).strip_suffix('\r').unwrap_or(s.strip_suffix('\n').unwrap_or(&s)).to_string()
+    };
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
     let base = std::env::temp_dir().join(format!("looka-base-{}-{nanos}", std::process::id()));
     let base_s = base.to_str().ok_or("non-utf8 path")?;
-    git_out(&["clone", "-q", "--shared", "--no-checkout", top.to_str().ok_or("non-utf8 path")?, base_s])?;
-    git_out(&["-C", base_s, "checkout", "-q", "--detach", &bk.head])?;
+    git_out(&mut git_isolated(), &["-c", "core.hooksPath=/dev/null", "clone", "-q", "--shared", "--no-checkout", &source_git_dir, base_s])?;
+    if let Err(e) = git_out(&mut git_isolated(), &["-C", base_s, "-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach", &bk.head]) {
+        let _ = fs::remove_dir_all(&base);
+        return Err(e);
+    }
     // canonical, so absolute paths printed by tools strip the same way as in the working tree
     let base = fs::canonicalize(&base).map_err(|e| e.to_string())?;
     let base_root = base.join(root.strip_prefix(&top).map_err(|e| e.to_string())?);
     // what git ignores is not in the clone: installs, generated clients (prisma/generated-client), build
     // output. Without them HEAD fails differently ("Cannot find module …") and nothing matches as pre-existing.
-    if let Ok(ignored) = git_out(&["-C", top.to_str().unwrap_or("."), "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]) {
+    if let Ok(ignored) = git_out(&mut git_for(&top), &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]) {
         for rel in ignored.lines().map(|l| l.trim_end_matches('/')).filter(|l| !l.is_empty() && !l.split('/').any(|c| c == ".looka")) {
             let (src, dst) = (top.join(rel), base.join(rel));
             if !dst.exists() {

@@ -216,9 +216,7 @@ fn w(name: &str, default: f64) -> f64 {
 
 /// Commits since each file was last touched (0 = HEAD), from the last 300 commits.
 fn recency(root: &Path) -> HashMap<String, usize> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let out = crate::run::git_for(root)
         .args(["log", "-n", "300", "--name-only", "--format=%x00", "--relative"])
         .output();
     let mut m = HashMap::new();
