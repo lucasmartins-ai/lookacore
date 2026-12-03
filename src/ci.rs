@@ -142,7 +142,7 @@ fn start_redis(svc: &Value, ci: &mut CiEnv) -> Result<(u16, u16), String> {
     };
     let host_port = svc["ports"][0].as_str().and_then(|p| p.split(':').next()).and_then(|p| p.parse().ok()).unwrap_or(6379);
     let port = free_port();
-    let child = Command::new(bin).args(["--port", &port.to_string(), "--save", "", "--appendonly", "no"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let child = Command::new(bin).args(["--bind", "127.0.0.1", "--port", &port.to_string(), "--save", "", "--appendonly", "no"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     ci.children.push(child); // before the check: torn down with the rest if it never listens
     let up = (0..30).any(|_| {
         std::thread::sleep(Duration::from_millis(100));
@@ -172,7 +172,30 @@ fn allowed_setup(root: &Path, wd: &str, cmd: &str) -> bool {
         let pkg = std::fs::read_to_string(root.join(wd).join("package.json")).unwrap_or_default();
         return serde_json::from_str::<Value>(&pkg).is_ok_and(|p| p["scripts"][s].is_string());
     }
-    matches!(w.as_slice(), ["npx", "prisma", ..] | ["prisma", ..] | ["alembic", ..] | [_, "manage.py", "migrate", ..] | ["python" | "python3", "-m", "alembic", ..])
+    matches!(
+        w.as_slice(),
+        ["npx", "prisma", ..]
+            | ["prisma", ..]
+            | ["alembic", ..]
+            | ["python" | "python3", "manage.py", "migrate", ..]
+            | ["python" | "python3", "-m", "alembic", ..]
+    )
+}
+
+fn remap_ports(val: &str, remap: &[(u16, u16)]) -> String {
+    if remap.is_empty() {
+        return val.to_string();
+    }
+    static HOST_PORT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(?:localhost|127\.0\.0\.1):(\d+)\b").unwrap());
+    HOST_PORT
+        .replace_all(val, |c: &regex::Captures| {
+            let port = c[1].parse::<u16>().ok();
+            match port.and_then(|p| remap.iter().find(|(from, _)| *from == p)) {
+                Some((_, to)) => format!("127.0.0.1:{to}"),
+                None => c[0].to_string(),
+            }
+        })
+        .into_owned()
 }
 
 /// Replicate the CI test job. Ok(None) when the project has no workflow with a test job; Err when a service of the
@@ -183,9 +206,11 @@ pub fn prepare(root: &Path, map: &detect::ProjectMap) -> Result<Option<CiEnv>, S
     let mut remap: Vec<(u16, u16)> = vec![];
     for (sname, svc) in job["services"].as_object().into_iter().flatten() {
         let image = svc["image"].as_str().unwrap_or(sname);
+        let img_base = image.split('@').next().unwrap_or(image).split(':').next().unwrap_or(image);
+        let img_name = img_base.rsplit('/').next().unwrap_or(img_base);
         let started = if image.starts_with("postgres") || image.contains("/postgres") {
             start_postgres(svc, &mut ci)
-        } else if image.starts_with("redis") {
+        } else if img_name == "redis" {
             start_redis(svc, &mut ci)
         } else {
             Err(format!("service `{sname}` ({image}) is not replicated"))
@@ -212,8 +237,8 @@ pub fn prepare(root: &Path, map: &detect::ProjectMap) -> Result<Option<CiEnv>, S
                 blocked.push(k.clone());
                 continue;
             }
-            // services moved to free ports: point URLs at them
-            let v = remap.iter().fold(v, |v, (from, to)| v.replace(&format!("localhost:{from}"), &format!("127.0.0.1:{to}")).replace(&format!("127.0.0.1:{from}"), &format!("127.0.0.1:{to}")));
+            // services moved to free ports: point URLs at them (single-pass, full port token only)
+            let v = remap_ports(&v, &remap);
             env.retain(|(e, _)| e != k);
             env.push((k.clone(), v));
         }
@@ -248,4 +273,25 @@ pub fn prepare(root: &Path, map: &detect::ProjectMap) -> Result<Option<CiEnv>, S
         ci.summary.push(format!("{} setup `{}`{}", if ev.ok { "✓" } else { "✗" }, cmd.lines().next().unwrap_or(""), if ev.ok { String::new() } else { format!(": {}", ev.output_tail.lines().last().unwrap_or("")) }));
     }
     Ok(Some(ci))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remap_ports_respects_port_boundaries_and_does_not_chain() {
+        let map = [(5432, 6379), (6379, 55001)];
+        assert_eq!(remap_ports("postgresql://u:p@localhost:5432/db", &map), "postgresql://u:p@127.0.0.1:6379/db");
+        assert_eq!(remap_ports("http://localhost:54320/api", &map), "http://localhost:54320/api");
+        assert_eq!(remap_ports("redis://127.0.0.1:6379/0", &map), "redis://127.0.0.1:55001/0");
+    }
+
+    #[test]
+    fn allowed_setup_rejects_arbitrary_manage_py_runner() {
+        let root = std::env::temp_dir();
+        assert!(allowed_setup(&root, ".", "python3 manage.py migrate"));
+        assert!(!allowed_setup(&root, ".", "sh manage.py migrate"));
+        assert!(!allowed_setup(&root, ".", "./evil manage.py migrate"));
+    }
 }

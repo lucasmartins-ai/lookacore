@@ -40,8 +40,8 @@ static PY_LOC: LazyLock<Regex> = re!(r"^(\S+?\.py):(\d+): (\w+(?:Error|Exception
 static MYPY: LazyLock<Regex> = re!(r"^(\S+?\.pyi?):(?:(\d+):)?(?:(\d+):)? (error|warning|note): (.+?)(?:\s+\[([\w-]+)\])?$");
 // ruff/flake8/pycodestyle concise: `src/a.py:86:89: E501 Line too long (120 > 88)`
 static RUFF: LazyLock<Regex> = re!(r"^(\S+?\.pyi?):(\d+):(\d+): ([A-Z]{1,4}\d{2,4}) (.+)$");
-// eslint "stylish": a file line, then indented `  12:5  error  msg  rule` lines
-static ESLINT_FILE: LazyLock<Regex> = re!(r"^(/\S+|\S+\.(?:[cm]?[jt]sx?|vue|svelte|astro))$");
+// eslint "stylish": a file line (including absolute paths with spaces and plugin extensions like .json/.md), then indented `  12:5  error  msg  rule` lines
+static ESLINT_FILE: LazyLock<Regex> = re!(r"^((?:/[^\r\n]+|\S+)\.[A-Za-z0-9]+)$");
 static ESLINT_ROW: LazyLock<Regex> = re!(r"^\s+(\d+):(\d+)\s+(error|warning)\s+(.+?)\s{2,}(\S+)$");
 // Swift runtime traps and uncaught Objective-C exceptions (iOS/macOS app logs)
 static SWIFT_FATAL: LazyLock<Regex> = re!(r"^(?:.*?: )?(\S+?\.swift):(\d+): Fatal error: (.+)$");
@@ -112,6 +112,10 @@ pub fn parse(raw: &str) -> Vec<Diagnostic> {
     let mut test_file: Option<String> = None; // vitest/jest: failing test lines follow their file's line
     let mut lint_file: Option<String> = None; // eslint stylish: rows follow their file's line
     for (i, l) in lines.iter().enumerate() {
+        if l.trim().is_empty() {
+            lint_file = None;
+            continue;
+        }
         let next = || lines.get(i + 1).map(|s| s.trim()).unwrap_or("");
         let found = if let Some(c) = GODOT_HEAD.captures(l) {
             let loc = lines.iter().skip(i + 1).take(3).find_map(|n| GODOT_AT.captures(n));
@@ -272,6 +276,9 @@ mod tests {
         assert_eq!((r.file.as_deref(), r.line, r.code.as_deref()), (Some("src/lcc/cleaning/speech.py"), Some(86), Some("E501")));
         let e = parse("/repo/app/page.tsx\n  12:5  error  'x' is defined but never used  @typescript-eslint/no-unused-vars\n");
         assert_eq!((e[0].file.as_deref(), e[0].line, e[0].code.as_deref()), (Some("/repo/app/page.tsx"), Some(12), Some("@typescript-eslint/no-unused-vars")));
+        let spaced = parse("/repo/My App/app/page.tsx\n  7:3  error  Unexpected any  @typescript-eslint/no-explicit-any\n\n/api/not-a-file\n  1:1  error  orphan  rule\n");
+        assert_eq!(spaced.len(), 1, "{spaced:?}");
+        assert_eq!((spaced[0].file.as_deref(), spaced[0].line), (Some("/repo/My App/app/page.tsx"), Some(7)));
         let f = one("Swift/ContiguousArrayBuffer.swift:695: Fatal error: Index out of range");
         assert_eq!((f.code.as_deref(), f.message.as_str()), (Some("swift-fatal"), "Fatal error: Index out of range"));
         assert_eq!(one("*** Terminating app due to uncaught exception 'NSInvalidArgumentException', reason: '-[X y]: unrecognized selector'").code.as_deref(), Some("NSInvalidArgumentException"));

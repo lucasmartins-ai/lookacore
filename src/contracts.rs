@@ -152,10 +152,12 @@ pub fn contracts(root: &Path, map: &ProjectMap) -> Contracts {
                 callers: vec![],
             })
         };
-        if let Some(route) = next_route(&rel) {
-            let methods: Vec<_> = NEXT_METHOD.captures_iter(&text).map(|c| (c[1].to_string(), c.get(0).unwrap().start())).collect();
-            for (m, off) in methods {
-                ep(&m, &route, off, "next");
+        if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") {
+            if let Some(route) = next_route(&rel) {
+                let methods: Vec<_> = NEXT_METHOD.captures_iter(&text).map(|c| (c[1].to_string(), c.get(0).unwrap().start())).collect();
+                for (m, off) in methods {
+                    ep(&m, &route, off, "next");
+                }
             }
         }
         for c in EXPRESS.captures_iter(&text) {
@@ -303,11 +305,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("looka-contracts-{}", std::process::id()));
         std::fs::create_dir_all(root.join("app/api/x")).unwrap();
         std::fs::write(root.join("app/api/x/route.ts"), "export async function POST() {}\n").unwrap();
+        std::fs::write(root.join("app/api/x/route.py"), "export async function GET() {}\n").unwrap();
         // axios instance named `api` is a client, and `method:` after a nested headers object is still found
         std::fs::write(root.join("client.ts"), "const api = axios.create();\napi.get('/api/users');\nfetch('/api/x', { headers: { a: 1 }, method: 'POST' });\nconst s = \"fetch('/api/cardápio/ééééééééééééééééééééééééééééééééééééééééééé')\";\n").unwrap();
         let map = crate::detect::detect(&root);
         let c = contracts(&root, &map);
-        assert!(c.endpoints.iter().all(|e| e.file != "client.ts"), "{:?}", c.endpoints);
+        assert!(c.endpoints.iter().all(|e| e.file != "client.ts" && e.file != "app/api/x/route.py"), "{:?}", c.endpoints);
         assert!(c.broken.iter().all(|b| b.path != "/api/x"), "{:?}", c.broken);
         let _ = std::fs::remove_dir_all(&root);
         assert!(matches("/api/files/**", "/api/files/a/b"));

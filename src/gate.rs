@@ -142,6 +142,12 @@ pub fn gate(root: Option<PathBuf>, hook: &str, timeout: Duration, require_trust:
     if hook == "claude-start" {
         // what was already uncommitted before the agent started is the owner's work, not the agent's
         state["sessions"][&session] = json!(fp);
+        if let Some(m) = state["sessions"].as_object_mut() {
+            while m.len() > 50 {
+                let Some(k) = m.keys().find(|k| k.as_str() != session.as_str()).cloned() else { break };
+                m.remove(&k);
+            }
+        }
         if let Err(e) = save(&root, &state) {
             return refuse(e);
         }
@@ -190,7 +196,7 @@ pub fn gate(root: Option<PathBuf>, hook: &str, timeout: Duration, require_trust:
     // a changed source file no check that ran could read is unverified, not passed: a check elsewhere (cargo in the
     // root, tsc in web/) says nothing about a Python script or an api/ package whose pytest is missing. Docs, config
     // or assets alone still pass.
-    let ran: Vec<&detect::Component> = map.components.iter().filter(|c| r.results.iter().any(|e| e.component == c.dir)).collect();
+    let ran = ran_components(&map.components, &r.results);
     let uncovered: Vec<String> = changed
         .files
         .iter()
@@ -243,6 +249,13 @@ pub fn gate(root: Option<PathBuf>, hook: &str, timeout: Duration, require_trust:
         eprint!("{reason}");
         1
     }
+}
+
+fn ran_components<'a>(components: &'a [detect::Component], results: &[run::Evidence]) -> Vec<&'a detect::Component> {
+    components
+        .iter()
+        .filter(|c| results.iter().any(|e| e.component == c.dir && (e.ecosystem.is_empty() || e.ecosystem == c.ecosystem)))
+        .collect()
 }
 
 // `cargo install` puts lkc in ~/.cargo/bin, which many shells (and so hook processes) don't have on PATH
@@ -349,5 +362,29 @@ mod tests {
         assert!(trust(&base.join("a")).starts_with("trusted"));
         assert!(!trusted(&nl), "a repo whose name ends in a newline must not inherit a's trust");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ran_components_matches_ecosystem_when_multiple_share_root() {
+        let node = detect::Component { dir: ".".into(), ecosystem: "node", manifest: "package.json".into(), name: None, frameworks: vec![], commands: vec![] };
+        let py = detect::Component { dir: ".".into(), ecosystem: "python", manifest: "pyproject.toml".into(), name: None, frameworks: vec![], commands: vec![] };
+        let ev = run::Evidence {
+            component: ".".into(),
+            ecosystem: "node".into(),
+            kind: "typecheck".into(),
+            command: "tsc --noEmit".into(),
+            ok: true,
+            exit_code: Some(0),
+            timed_out: false,
+            duration_ms: 1,
+            diagnostics: vec![],
+            output_tail: String::new(),
+        };
+        let comps = [node, py];
+        let ran = ran_components(&comps, &[ev]);
+        assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0].ecosystem, "node");
+        assert!(ran.iter().any(|c| run::reads(c, "src/a.ts")));
+        assert!(!ran.iter().any(|c| run::reads(c, "scripts/a.py")));
     }
 }

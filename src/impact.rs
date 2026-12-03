@@ -83,12 +83,13 @@ fn decls(d: &Doc) -> Vec<String> {
 }
 
 pub fn impact(root: &Path, map: &ProjectMap, targets: &[String]) -> Impact {
-    let docs = load(root);
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let docs = load(&canon_root);
     let (mut symbols, mut stems, mut files) = (vec![], vec![], BTreeSet::new());
     for t in targets {
-        let p = root.join(t);
+        let p = canon_root.join(t);
         if p.is_file() {
-            let r = rel(root, &p.canonicalize().unwrap_or(p));
+            let r = rel(&canon_root, &p.canonicalize().unwrap_or(p));
             if let Some(d) = docs.iter().find(|d| d.rel == r) {
                 symbols.extend(decls(d).into_iter().filter(|s| !symbols.contains(s)).collect::<Vec<_>>());
             }
@@ -129,7 +130,10 @@ pub fn impact(root: &Path, map: &ProjectMap, targets: &[String]) -> Impact {
         }
     }
     let mut frontier: Vec<usize> = docs.iter().enumerate().filter(|(_, d)| files.contains(&d.rel)).map(|(i, _)| i).collect();
-    let in_graph = frontier.iter().any(|&i| !imp[i].is_empty() || !rev[i].is_empty());
+    // targets with no reverse importer in the import graph (Go, C, tsconfig/workspace aliases, files >256KB omitted
+    // from `docs`, or symbol-only targets) still need the textual/name fallback; outgoing imports say nothing about who tests the file
+    let unresolved: Vec<usize> = frontier.iter().copied().filter(|&i| rev[i].is_empty()).collect();
+    let has_unindexed_or_symbols = targets.len() > files.len() || frontier.len() < files.len();
     let mut seen: HashSet<usize> = frontier.iter().copied().collect();
     for _ in 0..3 {
         let mut next = vec![];
@@ -147,23 +151,49 @@ pub fn impact(root: &Path, map: &ProjectMap, targets: &[String]) -> Impact {
         frontier = next;
     }
 
-    // fallback for code the graph can't resolve (symbol-only targets, go, C, unknown aliases): textual
-    // references, then tests mentioning the direct consumers, then tests named after the target
-    if !in_graph {
-        tests.extend(references.iter().map(|r| r.file.clone()).filter(|f| is_test(f)));
-        if !consumers.is_empty() {
+    // fallback for code the graph can't resolve (symbol-only targets, unindexed large files, go, C, unknown aliases):
+    // textual references, then tests mentioning the direct consumers, then tests named after the target
+    if !unresolved.is_empty() || has_unindexed_or_symbols {
+        let all_unresolved = has_unindexed_or_symbols || unresolved.len() == files.len();
+        let (fb_refs, fb_stems, fb_files): (Vec<&Ref>, Vec<String>, BTreeSet<String>);
+        let owned_refs;
+        if all_unresolved {
+            fb_refs = references.iter().collect();
+            fb_stems = stems.clone();
+            fb_files = files.clone();
+        } else {
+            let mut u_syms = vec![];
+            let mut u_stems = vec![];
+            let mut u_files = BTreeSet::new();
+            for &i in &unresolved {
+                for s in decls(&docs[i]) {
+                    if !u_syms.contains(&s) {
+                        u_syms.push(s);
+                    }
+                }
+                u_stems.push(stem(&docs[i].rel));
+                u_files.insert(docs[i].rel.clone());
+            }
+            owned_refs = refs(&docs, &u_syms, &u_stems, &u_files);
+            fb_refs = owned_refs.iter().collect();
+            fb_stems = u_stems;
+            fb_files = u_files;
+        }
+        tests.extend(fb_refs.iter().map(|r| r.file.clone()).filter(|f| is_test(f)));
+        let fb_consumers: BTreeSet<String> = fb_refs.iter().map(|r| r.file.clone()).filter(|f| !is_test(f)).collect();
+        if !fb_consumers.is_empty() {
             let (mut s2, mut st2) = (vec![], vec![]);
-            for d in docs.iter().filter(|d| consumers.contains(&d.rel)) {
+            for d in docs.iter().filter(|d| fb_consumers.contains(&d.rel)) {
                 s2.extend(decls(d));
                 st2.push(stem(&d.rel));
             }
-            let mut seen = files.clone();
-            seen.extend(consumers.iter().cloned());
+            let mut seen = fb_files;
+            seen.extend(fb_consumers.iter().cloned());
             tests.extend(refs(&docs, &s2, &st2, &seen).into_iter().map(|r| r.file).filter(|f| is_test(f)));
         }
         for t in &map.test_files {
             let name = t.rsplit('/').next().unwrap_or(t).to_lowercase();
-            if stems.iter().any(|s| s.len() >= 3 && name.contains(&s.to_lowercase())) {
+            if fb_stems.iter().any(|s| s.len() >= 3 && name.contains(&s.to_lowercase())) {
                 tests.insert(t.clone());
             }
         }
@@ -206,6 +236,8 @@ pub fn changes(root: &Path, base: Option<&str>) -> Result<(Vec<String>, bool), S
         return if base.is_some() { Err(format!("{} is not inside a git repository", root.display())) } else { Ok((vec![], true)) };
     };
     let top = Path::new(String::from_utf8_lossy(&top.stdout).trim()).to_path_buf();
+    let top = std::fs::canonicalize(&top).unwrap_or(top);
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     // (status, path) pairs: the working tree's, then the range's
     let mut entries = vec![];
     let raw = String::from_utf8_lossy(&st.stdout).into_owned();
@@ -236,7 +268,7 @@ pub fn changes(root: &Path, base: Option<&str>) -> Result<(Vec<String>, bool), S
     for (status, path) in &entries {
         let p = top.join(path);
         // build output only when untracked: tracked source under a dir named `build/` or `dist/` is a real change
-        if !p.starts_with(root) || (status.starts_with("??") && generated(&p)) {
+        if !p.starts_with(&canon_root) || (status.starts_with("??") && generated(&p)) {
             continue;
         }
         // prose (CHANGELOG.md, docs/*.md) can't break a build or test, and agents update it on nearly every
@@ -249,7 +281,7 @@ pub fn changes(root: &Path, base: Option<&str>) -> Result<(Vec<String>, bool), S
             complete = false;
             continue;
         }
-        let r = rel(root, &p);
+        let r = rel(&canon_root, &p);
         if !files.contains(&r) {
             files.push(r); // committed and edited again in the working tree: listed by both
         }
@@ -278,4 +310,44 @@ pub fn render(i: &Impact) -> String {
         s += &format!("verify with: {}\n", i.verify.iter().map(|v| format!("`{v}`")).collect::<Vec<_>>().join(", "));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn alias_imported_test_is_found_even_when_target_has_outgoing_imports() {
+        let root = std::env::temp_dir().join(format!("lkc-impact-alias-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("src/math.ts"), "export function add(a: number, b: number) { return a + b; }\n").unwrap();
+        fs::write(root.join("src/pricing.ts"), "import { add } from './math';\nexport function applyDiscount(x: number) { return add(x, -1); }\n").unwrap();
+        // Test uses an unresolvable workspace alias (@acme/pricing) instead of relative path
+        fs::write(root.join("tests/checkout.test.ts"), "import { applyDiscount } from '@acme/pricing';\nconsole.log(applyDiscount(10));\n").unwrap();
+
+        let map = crate::detect::detect(&root);
+        let imp = impact(&root, &map, &["src/pricing.ts".into()]);
+        assert!(imp.tests.contains(&"tests/checkout.test.ts".to_string()), "tests: {:?}", imp.tests);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn changes_works_through_symlinked_repo_path() {
+        let base = std::env::temp_dir().join(format!("lkc-impact-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let link = base.join("link");
+        fs::create_dir_all(&real).unwrap();
+        assert!(Command::new("git").arg("-C").arg(&real).args(["init", "-q"]).status().unwrap().success());
+        fs::write(real.join("app.ts"), "export const x = 1;\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let (files, complete) = changes(&link, None).unwrap();
+        assert!(complete);
+        assert_eq!(files, vec!["app.ts"]);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

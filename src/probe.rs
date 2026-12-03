@@ -819,13 +819,58 @@ fn get(host: &str, path: &str, timeout: Duration) -> Result<(u16, String, Option
             break;
         }
     }
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or("not an HTTP response")?;
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let (head_bytes, body_bytes) = match split {
+        Some(i) => (&raw[..i], &raw[i + 4..]),
+        None => (raw.as_slice(), &[][..]),
+    };
+    let head = String::from_utf8_lossy(head_bytes);
+    let status = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or("not an HTTP response")?;
+    let chunked = head.lines().any(|l| {
+        l.split_once(':')
+            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked"))
+    });
+    let body = if chunked {
+        let decoded = decode_chunked(body_bytes)?;
+        String::from_utf8_lossy(&decoded).into_owned()
+    } else {
+        String::from_utf8_lossy(body_bytes).into_owned()
+    };
     let location = head
         .lines()
         .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.trim().to_string()));
-    Ok((status, body.to_string(), location))
+    Ok((status, body, location))
+}
+
+fn decode_chunked(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut finished = false;
+    while i < bytes.len() {
+        let rel_crlf = bytes[i..].windows(2).position(|w| w == b"\r\n").ok_or("incomplete chunked header")?;
+        let header = std::str::from_utf8(&bytes[i..i + rel_crlf]).map_err(|_| "invalid chunked header")?;
+        let hex = header.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16).map_err(|_| "invalid chunk size")?;
+        i = i.checked_add(rel_crlf + 2).ok_or("chunk offset overflow")?;
+        if size == 0 {
+            finished = true;
+            break;
+        }
+        let end = i.checked_add(size).ok_or("chunk size overflow")?;
+        if end > bytes.len() {
+            return Err("truncated chunked body".into());
+        }
+        out.extend_from_slice(&bytes[i..end]);
+        i = end;
+        if bytes.get(i..i + 2) != Some(b"\r\n") {
+            return Err("missing chunk CRLF".into());
+        }
+        i += 2;
+    }
+    if !finished {
+        return Err("incomplete chunked response".into());
+    }
+    Ok(out)
 }
 
 fn crawl(host: &str, seeds: Vec<String>, templates: &[(String, Regex)], max_pages: usize, per_page: Duration) -> (Vec<Page>, Vec<String>) {
@@ -1209,5 +1254,25 @@ mod tests {
     fn percent_decoding() {
         assert_eq!(percent_decode("/a%20b/%2e%2e"), "/a b/..");
         assert_eq!(percent_decode("/bad%zz%"), "/bad%zz%");
+    }
+
+    #[test]
+    fn decodes_chunked_http_bodies() {
+        // Split a 2-byte UTF-8 char ("é" = C3 A9) across two chunks to prove raw-byte framing
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"7;ext=1\r\n{\"a\":\"");
+        raw.push(0xC3);
+        raw.extend_from_slice(b"\r\n9\r\n");
+        raw.push(0xA9);
+        raw.extend_from_slice(b"\",\"b\":2}\r\n0\r\n\r\n");
+        let decoded = decode_chunked(&raw).unwrap();
+        let body = String::from_utf8(decoded).unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["a"], "é");
+        assert_eq!(v["b"], 2);
+        // Incomplete or truncated chunked responses must error
+        assert!(decode_chunked(b"5\r\nhello\r\n").is_err());
+        assert!(decode_chunked(b"10\r\nhi").is_err());
+        assert!(decode_chunked(b"ffffffffffffffff\r\nhi").is_err());
     }
 }

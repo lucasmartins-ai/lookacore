@@ -143,6 +143,26 @@ pub fn has_bin(dir: &Path, bin: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
 }
 
+/// Relative path from `dir` to `node_modules/.bin/<bin>`, walking up to `root` for hoisted monorepo installs.
+pub fn node_bin(root: &Path, dir: &Path, bin: &str) -> Option<String> {
+    let mut cur = dir;
+    let mut depth = 0usize;
+    loop {
+        if cur.join("node_modules/.bin").join(bin).is_file() {
+            return Some(format!("{}node_modules/.bin/{bin}", "../".repeat(depth)));
+        }
+        if cur == root {
+            return None;
+        }
+        let parent = cur.parent()?;
+        if !parent.starts_with(root) {
+            return None;
+        }
+        cur = parent;
+        depth += 1;
+    }
+}
+
 fn cmd(dir: &Path, kind: &'static str, bin: &str, run: impl Into<String>) -> Cmd {
     Cmd { kind, run: run.into(), available: has_bin(dir, bin) }
 }
@@ -223,7 +243,7 @@ pub fn detect(root: &Path) -> ProjectMap {
         let text = fs::read_to_string(m).unwrap_or_default();
         let c = match eco {
             "rust" => Some(cargo(dir, &text)),
-            "node" => node(dir, &text),
+            "node" => node(root, dir, &text),
             "python" => Some(python(dir)),
             "go" => Some(go(dir, &text)),
             "cmake" => Some(cmake(dir, &text)),
@@ -261,12 +281,21 @@ fn cargo(dir: &Path, t: &str) -> Component {
     comp("rust", cap(r#"(?m)^name\s*=\s*"([^"]+)""#, t), fw, cmds)
 }
 
-fn node(dir: &Path, t: &str) -> Option<Component> {
+fn node(root: &Path, dir: &Path, t: &str) -> Option<Component> {
     let v: Value = serde_json::from_str(t).ok()?;
-    let pm = [("pnpm-lock.yaml", "pnpm"), ("bun.lock", "bun"), ("bun.lockb", "bun"), ("yarn.lock", "yarn")]
-        .iter()
-        .find(|(f, _)| dir.join(f).exists())
-        .map_or("npm", |(_, p)| *p);
+    let lockfiles = [("pnpm-lock.yaml", "pnpm"), ("bun.lock", "bun"), ("bun.lockb", "bun"), ("yarn.lock", "yarn"), ("package-lock.json", "npm")];
+    let mut pm = "npm";
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if let Some((_, p)) = lockfiles.iter().find(|(f, _)| d.join(f).exists()) {
+            pm = p;
+            break;
+        }
+        if d == root {
+            break;
+        }
+        cur = d.parent().filter(|p| p.starts_with(root));
+    }
     let scripts = v["scripts"].as_object();
     let has = |k: &str| {
         scripts.and_then(|s| s.get(k)).and_then(Value::as_str).is_some_and(|s| !s.contains("no test specified"))
@@ -285,7 +314,8 @@ fn node(dir: &Path, t: &str) -> Option<Component> {
         }
     }
     if !cmds.iter().any(|c| c.kind == "typecheck") && dir.join("tsconfig.json").exists() {
-        cmds.push(cmd(dir, "typecheck", "node_modules/.bin/tsc", "node_modules/.bin/tsc --noEmit"));
+        let tsc = node_bin(root, dir, "tsc").unwrap_or_else(|| "node_modules/.bin/tsc".into());
+        cmds.push(cmd(dir, "typecheck", &tsc, format!("{tsc} --noEmit")));
     }
     let deps: Vec<&String> = ["dependencies", "devDependencies", "peerDependencies"]
         .iter()
@@ -311,7 +341,10 @@ fn python(dir: &Path) -> Component {
         .collect::<Vec<_>>()
         .join("\n");
     let tl = t.to_lowercase();
-    let py = if dir.join(".venv/bin/python").is_file() { ".venv/bin/python" } else { "python3" };
+    let py = [".venv/bin/python", "venv/bin/python"]
+        .into_iter()
+        .find(|p| dir.join(p).is_file())
+        .unwrap_or("python3");
     let mut cmds = vec![if dir.join("requirements.txt").is_file() {
         cmd(dir, "install", py, format!("{py} -m pip install -r requirements.txt"))
     } else {
@@ -322,7 +355,10 @@ fn python(dir: &Path) -> Component {
         cmds.push(cmd(dir, "test", py, format!("{py} -m pytest -q")));
     }
     if tl.contains("ruff") {
-        let ruff = if dir.join(".venv/bin/ruff").is_file() { ".venv/bin/ruff" } else { "ruff" };
+        let ruff = [".venv/bin/ruff", "venv/bin/ruff"]
+            .into_iter()
+            .find(|p| dir.join(p).is_file())
+            .unwrap_or("ruff");
         cmds.push(cmd(dir, "lint", ruff, format!("{ruff} check --output-format=concise .")));
     }
     if tl.contains("mypy") {
@@ -499,4 +535,32 @@ pub fn render(m: &ProjectMap) -> String {
     }
     s += &format!("test files: {}\n", m.test_files.len());
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monorepo_subpackage_inherits_root_lockfile_and_hoisted_bin() {
+        let root = std::env::temp_dir().join(format!("lkc-mono-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        fs::create_dir_all(root.join("apps/web")).unwrap();
+        fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        fs::write(root.join("node_modules/.bin/tsc"), "#!/bin/sh\n").unwrap();
+        fs::write(root.join("apps/web/package.json"), r#"{"name":"web","scripts":{"test":"vitest run"}}"#).unwrap();
+        fs::write(root.join("apps/web/tsconfig.json"), "{}").unwrap();
+
+        let map = detect(&root);
+        let web = map.components.iter().find(|c| c.dir == "apps/web").expect("apps/web component");
+        assert_eq!(web.cmd("test").unwrap().run, "pnpm run test");
+        let tsc = web.cmd("typecheck").unwrap();
+        assert_eq!(tsc.run, "../../node_modules/.bin/tsc --noEmit");
+        assert!(tsc.available);
+        assert_eq!(node_bin(&root, &root.join("apps/web"), "tsc").as_deref(), Some("../../node_modules/.bin/tsc"));
+        assert_eq!(node_bin(&root, &root.join("apps/web"), "missing"), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

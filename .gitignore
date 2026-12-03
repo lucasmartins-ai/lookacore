@@ -1,7 +1,10 @@
 target/
 .looka/
+.DS_Store
 __pycache__/
 .pytest_cache/
+fixtures/**/*.uid
+fixtures/**/*.import
 
 # raw benchmark data quotes private repos (code, commit messages); only the aggregate is versioned
 bench/results/*

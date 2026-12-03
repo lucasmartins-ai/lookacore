@@ -46,6 +46,34 @@ fn ci_lines(ci: &Option<ci::CiEnv>) -> String {
     ci.as_ref().map(|c| c.summary.iter().map(|l| format!("{l}\n")).collect()).unwrap_or_default()
 }
 
+/// Validates a destination path stays inside `default_root` (no absolute escape, no `..`, no symlink escape — including dangling symlinks).
+fn inside_out(default_root: &Path, root: &Path, raw: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let rel = Path::new(raw);
+    if rel.as_os_str().is_empty() || rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_))) {
+        return None;
+    }
+    inside_out_path(default_root, &root.join(rel))
+}
+
+fn inside_out_path(default_root: &Path, full: &Path) -> Option<PathBuf> {
+    let rel = full.strip_prefix(default_root).ok()?;
+    let mut cur = default_root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                // dangling symlinks have exists() == false and could let a writer create files outside default_root
+                let target = fs::canonicalize(&cur).ok()?;
+                if !target.starts_with(default_root) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(full.to_path_buf())
+}
+
 fn call(default_root: &Path, p: &Value) -> Value {
     let a = &p["arguments"];
     // tools stay inside the server's root: a typo'd root must not silently map/verify another project
@@ -106,7 +134,8 @@ fn call(default_root: &Path, p: &Value) -> Value {
                 Ok(c) => c.flatten(),
                 Err(e) => return error(e),
             };
-            run::verify(&root, &map, &kinds, a["component"].as_str(), changed.as_ref(), timeout).map(|r| ci_lines(&ci) + &fmt(json, &r, || run::render(&r)))
+            let prefix = if json { String::new() } else { ci_lines(&ci) };
+            run::verify(&root, &map, &kinds, a["component"].as_str(), changed.as_ref(), timeout).map(|r| prefix + &fmt(json, &r, || run::render(&r)))
         }
         "looka_probe" => {
             let timeout = Duration::from_secs(a["timeout_secs"].as_u64().unwrap_or(600).min(1800));
@@ -116,17 +145,30 @@ fn call(default_root: &Path, p: &Value) -> Value {
                 Ok(c) => c.flatten(),
                 Err(e) => return error(e),
             };
-            probe::probe(&root, &map, a["component"].as_str(), pages, timeout).map(|p| ci_lines(&ci) + &fmt(json, &p, || probe::render(&p)))
+            let prefix = if json { String::new() } else { ci_lines(&ci) };
+            probe::probe(&root, &map, a["component"].as_str(), pages, timeout).map(|p| prefix + &fmt(json, &p, || probe::render(&p)))
         }
         "looka_assets" => {
             let map = detect::detect(&root);
             match a["blend"].as_str() {
                 Some(b) => match inside(&root.join(b)) {
                     Some(src) => {
-                        let export = a["export_for"].as_str().map(|t| {
-                            let out = a["out"].as_str().map(|o| root.join(o)).unwrap_or_else(|| blender::default_out(&root, &src, t));
-                            (t, out)
-                        });
+                        let export = match a["export_for"].as_str() {
+                            Some(t) => {
+                                let out = match a["out"].as_str() {
+                                    Some(o) => match inside_out(default_root, &root, o) {
+                                        Some(p) => p,
+                                        None => return error(format!("out `{o}` must stay inside {}", default_root.display())),
+                                    },
+                                    None => match inside_out_path(default_root, &blender::default_out(&root, &src, t)) {
+                                        Some(p) => p,
+                                        None => return error(format!("default export path escapes {}", default_root.display())),
+                                    },
+                                };
+                                Some((t, out))
+                            }
+                            None => None,
+                        };
                         blender::run(&root, &src, export).map(|r| fmt(json, &r, || blender::render(&r)))
                     }
                     None => Err(format!("{b}: not found inside the project")),
@@ -205,5 +247,32 @@ pub fn serve(root: PathBuf) {
         };
         let _ = writeln!(stdout, "{resp}");
         let _ = stdout.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inside_out_blocks_escapes_and_allows_nested_targets() {
+        let base = std::env::temp_dir().join(format!("lkc-mcp-out-{}", std::process::id()));
+        let root = base.join("repo");
+        let outside = base.join("outside");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("future.glb"), root.join("dangling.glb")).unwrap();
+
+        assert!(inside_out(&root, &root, "public/models/a.glb").is_some());
+        assert!(inside_out(&root, &root, "/tmp/evil.glb").is_none());
+        assert!(inside_out(&root, &root, "../outside/evil.glb").is_none());
+        assert!(inside_out(&root, &root, "link/evil.glb").is_none());
+        assert!(inside_out(&root, &root, "dangling.glb").is_none());
+        assert!(inside_out_path(&root, &root.join("link/model.glb")).is_none());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

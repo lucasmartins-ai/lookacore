@@ -29,6 +29,8 @@ pub const ENV_KEEP: &[&str] = &[
 #[derive(Serialize)]
 pub struct Evidence {
     pub component: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ecosystem: String,
     pub kind: String,
     pub command: String,
     pub ok: bool,
@@ -84,6 +86,7 @@ pub fn exec(root: &Path, comp: &Component, cmd: &Cmd, timeout: Duration) -> Evid
     let start = Instant::now();
     let mut ev = Evidence {
         component: comp.dir.clone(),
+        ecosystem: comp.ecosystem.to_string(),
         kind: cmd.kind.to_string(),
         command: cmd.run.clone(),
         ok: false,
@@ -222,20 +225,43 @@ fn runs_test(c: &Component, test: &str) -> bool {
     reads(c, test) && (c.ecosystem != "go" || test.ends_with("_test.go"))
 }
 
+fn pkg_script(manifest: &Path, key: &str) -> Option<String> {
+    let raw = fs::read_to_string(manifest).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    v["scripts"][key].as_str().map(String::from)
+}
+
 /// The component's test command narrowed to `tests` (root-relative), for runners that take file filters.
-/// None = runner can't filter (cargo, make, …): run the full suite.
-fn narrowed(c: &Component, cmd: &Cmd, tests: &[String]) -> Option<Cmd> {
+/// None = runner can't filter (cargo, make, …), script passes custom config flags, or local binary isn't installed: run the full suite.
+/// `allow_empty`: pass `--passWithNoTests` (for change selection, which may include excluded specs);
+/// `false` for `rerun_alone`, where matching zero tests must never masquerade as a flaky pass.
+fn narrowed(root: &Path, c: &Component, cmd: &Cmd, tests: &[String], allow_empty: bool) -> Option<Cmd> {
     let raw: Vec<&str> = tests
         .iter()
         .filter(|t| runs_test(c, t))
         .filter_map(|t| if c.dir == "." { Some(t.as_str()) } else { t.strip_prefix(&format!("{}/", c.dir)) })
         .collect();
+    if raw.is_empty() {
+        return None;
+    }
     let mine: Vec<String> = raw.iter().map(|t| quote(t)).collect();
+    let dir = root.join(&c.dir);
+    let pass_empty = if allow_empty { " --passWithNoTests" } else { "" };
     let base = match c.ecosystem {
-        // the selection may hold files the runner's config excludes (a Playwright spec next to vitest units):
-        // matching none of them is not a failure
-        "node" if c.frameworks.iter().any(|f| f == "vitest") => "node_modules/.bin/vitest run --passWithNoTests".to_string(),
-        "node" if c.frameworks.iter().any(|f| f == "jest") => "node_modules/.bin/jest --passWithNoTests".to_string(),
+        "node" if c.frameworks.iter().any(|f| f == "vitest" || f == "jest") => {
+            if let Some(script) = pkg_script(&root.join(&c.manifest), cmd.run.split_whitespace().last().unwrap_or("test")) {
+                if script.contains("--config") || script.contains(" -c ") || script.contains("--project") || script.contains("--workspace") {
+                    return None;
+                }
+            }
+            if c.frameworks.iter().any(|f| f == "vitest") {
+                let bin = crate::detect::node_bin(root, &dir, "vitest")?;
+                format!("{bin} run{pass_empty}")
+            } else {
+                let bin = crate::detect::node_bin(root, &dir, "jest")?;
+                format!("{bin}{pass_empty}")
+            }
+        }
         "python" if cmd.run.contains("pytest") => cmd.run.clone(),
         "go" => {
             let mut pkgs: Vec<String> = raw.iter().map(|t| quote(&format!("./{}", t.rsplit_once('/').map_or(".", |(d, _)| d)))).collect();
@@ -259,7 +285,7 @@ pub struct Changed {
 
 /// The component's lint command narrowed to the changed files, for eslint- and ruff-based linters.
 /// Some(None) = nothing of this component's changed; None = linter can't be narrowed, run it whole.
-fn narrowed_lint(c: &Component, cmd: &Cmd, files: &[String]) -> Option<Option<Cmd>> {
+fn narrowed_lint(root: &Path, c: &Component, cmd: &Cmd, files: &[String]) -> Option<Option<Cmd>> {
     let mine: Vec<&str> = files
         .iter()
         .filter_map(|f| if c.dir == "." { Some(f.as_str()) } else { f.strip_prefix(&format!("{}/", c.dir)) })
@@ -269,12 +295,14 @@ fn narrowed_lint(c: &Component, cmd: &Cmd, files: &[String]) -> Option<Option<Cm
     };
     let (bin, args) = match c.ecosystem {
         "node" => {
-            let script = fs::read_to_string(Path::new(&c.manifest)).unwrap_or_default();
+            let script = pkg_script(Path::new(&c.manifest), "lint")
+                .unwrap_or_else(|| fs::read_to_string(Path::new(&c.manifest)).unwrap_or_default());
             let uses_eslint = script.contains("eslint") || script.contains("next lint");
-            if !uses_eslint || !cmd.run.contains("lint") {
+            if !uses_eslint || !cmd.run.contains("lint") || script.contains("--max-warnings") || script.contains("--config") || script.contains(" -c ") {
                 return None;
             }
-            ("node_modules/.bin/eslint".to_string(), pick(&["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"]))
+            let bin = crate::detect::node_bin(root, &root.join(&c.dir), "eslint")?;
+            (bin, pick(&["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"]))
         }
         "python" if cmd.run.contains("ruff") => (cmd.run.trim_end_matches(" .").to_string(), pick(&["py"])),
         _ => return None,
@@ -298,7 +326,7 @@ pub fn verify(root: &Path, map: &ProjectMap, kinds: &[String], component: Option
                 Some(ch) if *k == "lint" && ch.complete => {
                     // manifest path is root-relative; resolve it for the script check
                     let abs = Component { manifest: root.join(&c.manifest).display().to_string(), ..c.clone() };
-                    match narrowed_lint(&abs, full, &ch.files) {
+                    match narrowed_lint(root, &abs, full, &ch.files) {
                         Some(None) => {
                             skipped.push(format!("({}) lint: no changed files to lint", c.dir));
                             continue;
@@ -316,7 +344,7 @@ pub fn verify(root: &Path, map: &ProjectMap, kinds: &[String], component: Option
                         skipped.push(format!("({}) test: no tests affected by the changes", c.dir));
                         continue;
                     }
-                    narrow = narrowed(c, full, tests);
+                    narrow = narrowed(root, c, full, tests, true);
                     narrow.as_ref().unwrap_or(full)
                 }
                 _ => full,
@@ -383,7 +411,7 @@ fn attribute(root: &Path, map: &ProjectMap, results: &mut [Evidence], changed: &
             // tracked source under a `build/` or `dist/` dir must still count, or the gate fails open there.
             let ignored = |f: &str| {
                 crate::impact::generated(Path::new(f))
-                    && Command::new("git").arg("-C").arg(root.join(&e.component)).args(["check-ignore", "-q", "--", f]).status().is_ok_and(|s| s.success())
+                    && Command::new("git").arg("-C").arg(root).args(["check-ignore", "-q", "--", f]).status().is_ok_and(|s| s.success())
             };
             x.preexisting = x.file.as_deref().is_some_and(ignored);
         }
@@ -425,19 +453,29 @@ fn parallel<T: Send, F: FnOnce() -> T + Send>(fs: Vec<F>) -> Vec<T> {
 /// (or a test written to fail once), so it keeps blocking.
 fn rerun_alone(root: &Path, map: &ProjectMap, e: &mut Evidence, changed: &Changed, timeout: Duration) {
     let new: Vec<usize> = (0..e.diagnostics.len()).filter(|&i| !e.diagnostics[i].preexisting).collect();
-    let Some(c) = map.components.iter().find(|c| c.dir == e.component) else { return };
+    let Some(c) = map.components.iter().find(|c| c.dir == e.component && (e.ecosystem.is_empty() || c.ecosystem == e.ecosystem)) else { return };
     if new.is_empty() || new.iter().any(|&i| e.diagnostics[i].file.is_none()) {
         return;
     }
-    // diagnostics are relative to the component; narrowed() takes root-relative test paths
-    let mut files: Vec<String> = new.iter().filter_map(|&i| e.diagnostics[i].file.clone()).map(|f| if c.dir == "." { f } else { format!("{}/{f}", c.dir) }).collect();
+    // diagnostics normalized by exec() are already root-relative; only prefix c.dir if still component-relative
+    let mut files: Vec<String> = new
+        .iter()
+        .filter_map(|&i| e.diagnostics[i].file.clone())
+        .map(|f| {
+            if c.dir != "." && !f.starts_with(&format!("{}/", c.dir)) && !root.join(&f).exists() && root.join(&c.dir).join(&f).exists() {
+                format!("{}/{f}", c.dir)
+            } else {
+                f
+            }
+        })
+        .collect();
     files.sort();
     files.dedup();
     let affected = |f: &String| changed.files.contains(f) || changed.tests.contains(f);
-    if files.len() > 20 || files.iter().any(affected) {
+    if files.len() > 20 || files.iter().any(affected) || files.iter().any(|f| !root.join(f).is_file() || !runs_test(c, f)) {
         return;
     }
-    let Some(cmd) = c.cmd("test").and_then(|full| narrowed(c, full, &files)) else { return };
+    let Some(cmd) = c.cmd("test").and_then(|full| narrowed(root, c, full, &files, false)) else { return };
     eprintln!("looka: re-running {} failing test file(s) alone to rule out flakiness", files.len());
     let again = exec(root, c, &cmd, timeout);
     // only a clean pass clears them: messages can vary between runs (values, timings), so no per-message matching
@@ -648,10 +686,88 @@ mod tests {
 
     #[test]
     fn test_selection_respects_the_runner_language() {
+        let root = std::env::temp_dir();
         let py = Component { dir: ".".into(), ecosystem: "python", manifest: String::new(), name: None, frameworks: vec![], commands: vec![] };
         let cmd = Cmd { kind: "test", run: "python -m pytest -q".into(), available: true };
-        let n = narrowed(&py, &cmd, &["tests/test_a.py".into(), "test/index.test.js".into()]).unwrap();
+        let n = narrowed(&root, &py, &cmd, &["tests/test_a.py".into(), "test/index.test.js".into()], true).unwrap();
         assert!(n.run.contains("tests/test_a.py") && !n.run.contains("index.test.js"), "{}", n.run);
+    }
+
+    #[test]
+    fn narrowed_uses_hoisted_node_bin_and_strict_mode_drops_pass_with_no_tests() {
+        let root = std::env::temp_dir().join(format!("lkc-narrow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        fs::write(root.join("node_modules/.bin/vitest"), "#!/bin/sh\n").unwrap();
+        let web = Component {
+            dir: "apps/web".into(),
+            ecosystem: "node",
+            manifest: "apps/web/package.json".into(),
+            name: Some("web".into()),
+            frameworks: vec!["vitest".into()],
+            commands: vec![],
+        };
+        let cmd = Cmd { kind: "test", run: "pnpm run test".into(), available: true };
+        let loose = narrowed(&root, &web, &cmd, &["apps/web/src/a.test.ts".into()], true).unwrap();
+        assert_eq!(loose.run, "../../node_modules/.bin/vitest run --passWithNoTests 'src/a.test.ts'");
+        let strict = narrowed(&root, &web, &cmd, &["apps/web/src/a.test.ts".into()], false).unwrap();
+        assert_eq!(strict.run, "../../node_modules/.bin/vitest run 'src/a.test.ts'");
+        assert!(narrowed(&root, &web, &cmd, &["apps/other/a.test.ts".into()], true).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rerun_alone_does_not_double_prefix_subcomponent_paths_or_waive_affected_tests() {
+        let root = std::env::temp_dir().join(format!("lkc-rerun-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("apps/web/node_modules/.bin")).unwrap();
+        fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        fs::write(root.join("apps/web/src/a.test.ts"), "test\n").unwrap();
+        // Fake vitest that exits 0 if passed a nonexistent path (simulating --passWithNoTests) and 1 if the real file is passed
+        let bin = root.join("apps/web/node_modules/.bin/vitest");
+        fs::write(&bin, "#!/bin/sh\nfor a in \"$@\"; do [ -f \"$a\" ] && exit 1; done\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let web = Component {
+            dir: "apps/web".into(),
+            ecosystem: "node",
+            manifest: "apps/web/package.json".into(),
+            name: Some("web".into()),
+            frameworks: vec!["vitest".into()],
+            commands: vec![Cmd { kind: "test", run: "npm run test".into(), available: true }],
+        };
+        let map = ProjectMap { root: root.display().to_string(), files: 1, languages: Default::default(), components: vec![web], entrypoints: vec![], test_files: vec!["apps/web/src/a.test.ts".into()] };
+        let mut ev = Evidence {
+            component: "apps/web".into(),
+            ecosystem: "node".into(),
+            kind: "test".into(),
+            command: "npm run test".into(),
+            ok: false,
+            exit_code: Some(1),
+            timed_out: false,
+            duration_ms: 1,
+            diagnostics: vec![Diagnostic {
+                severity: "error".into(),
+                file: Some("apps/web/src/a.test.ts".into()),
+                line: Some(1),
+                col: None,
+                code: None,
+                message: "boom".into(),
+                hint: None,
+                preexisting: false,
+                flaky: false,
+            }],
+            output_tail: String::new(),
+        };
+        // Even when the test is NOT in changed.tests and complete=true, re-running must pass `src/a.test.ts` (not `apps/web/src/a.test.ts`), so it still fails and stays non-flaky
+        let ch = Changed { files: vec!["apps/web/src/other.ts".into()], tests: vec![], complete: true, base: None };
+        rerun_alone(&root, &map, &mut ev, &ch, Duration::from_secs(10));
+        assert!(!ev.diagnostics[0].flaky, "subcomponent failure was falsely waived as flaky");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
