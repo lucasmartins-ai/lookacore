@@ -438,8 +438,9 @@ fn vars_come_from_the_vars_file() {
 
 #[test]
 fn docker_down_is_not_verified() {
-    let (dir, home) = wf_repo("down", "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n");
-    let (code, v) = ci_json(&dir, &home, &[NO_DOCKER]);
+    let (dir, home, path) = engine_repo("down", false);
+    let (code, out, _) = engine_ci(&dir, &home, &path, &[NO_DOCKER]);
+    let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!((code, &v["legs"]), (2, &json!([])), "{v}");
     assert!(v["error"].as_str().is_some_and(|e| e.starts_with("docker is not running")), "{v}");
     done(&dir, &home);
@@ -1299,15 +1300,30 @@ case "$1" in
 esac
 "#;
 
-/// A repo with one ubuntu leg, and the PATH `lkc ci` gets: `FAKE_DOCKER`, `FAKE_COLIMA` when `colima`, then the
-/// system's dirs only, so neither the real docker nor the real colima is reachable.
+/// A repo with one ubuntu leg, and the PATH `lkc ci` gets: `FAKE_DOCKER`, `FAKE_COLIMA` when `colima`, then a
+/// shadow of `/usr/bin` and `/bin` without `docker` or `colima`, so neither the real docker (which lives in
+/// `/usr/bin` on Ubuntu) nor the real colima is reachable.
 fn engine_repo(name: &str, colima: bool) -> (PathBuf, PathBuf, String) {
     let (dir, home) = wf_repo(name, "on: pull_request\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n");
     exe(&home.join("enginebin/docker"), FAKE_DOCKER);
     if colima {
         exe(&home.join("enginebin/colima"), FAKE_COLIMA);
     }
-    (dir, home.clone(), format!("{}:/usr/bin:/bin", home.join("enginebin").display()))
+    let sysbin = home.join("sysbin");
+    std::fs::create_dir_all(&sysbin).unwrap();
+    for src_dir in ["/usr/bin", "/bin"] {
+        for entry in std::fs::read_dir(src_dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if name == "docker" || name == "colima" {
+                continue;
+            }
+            let dst = sysbin.join(&name);
+            if !dst.exists() {
+                let _ = std::os::unix::fs::symlink(entry.path(), dst);
+            }
+        }
+    }
+    (dir, home.clone(), format!("{}:{}", home.join("enginebin").display(), sysbin.display()))
 }
 
 /// `lkc ci --json` with HOME at `home`, PATH `path`, no DOCKER_HOST or lkc knob from this process, plus `env`:
