@@ -27,9 +27,9 @@ use std::path::PathBuf;
 use std::process::exit;
 use std::time::Duration;
 
-const USAGE: &str = "lkc (LookaCore) — development layer for AI coding agents · alias: looka
+const USAGE: &str = "lkc (LookaCore) — local verification gate and CI for AI coding agents · alias: looka
 
-usage: looka <command> [args] [--root DIR] [--json]
+usage: lkc <command> [args] [--root DIR] [--json]
 
   map                         components, toolchains, build/typecheck/lint/test commands
   context <task…> [--budget N] ranked files, outlines and snippets for a task
@@ -144,7 +144,7 @@ fn main() {
     let root: PathBuf = match std::fs::canonicalize(get("root").unwrap_or_else(|| ".".into())) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("looka: bad --root: {e}");
+            eprintln!("lkc: bad --root: {e}");
             exit(2)
         }
     };
@@ -175,14 +175,14 @@ fn main() {
             let base = get("base");
             let targets = if flags.contains_key("changed") || base.is_some() {
                 impact::changed_files(&root, base.as_deref()).unwrap_or_else(|e| {
-                    eprintln!("looka impact: {e}");
+                    eprintln!("lkc impact: {e}");
                     exit(2)
                 })
             } else {
                 pos.clone()
             };
             if targets.is_empty() {
-                eprintln!("looka impact: no targets (pass files/symbols, or --changed inside a git repo with changes)");
+                eprintln!("lkc impact: no targets (pass files/symbols, or --changed inside a git repo with changes)");
                 exit(2)
             }
             let i = impact::impact(&root, &detect::detect(&root), &targets);
@@ -199,7 +199,7 @@ fn main() {
             let base = get("base");
             let changed = (flags.contains_key("changed") || base.is_some()).then(|| {
                 let (files, complete) = impact::changes(&root, base.as_deref()).unwrap_or_else(|e| {
-                    eprintln!("looka verify: {e}");
+                    eprintln!("lkc verify: {e}");
                     exit(2)
                 });
                 run::Changed { tests: impact::impact(&root, &map, &files).tests, files, complete, base }
@@ -249,7 +249,7 @@ fn main() {
                         };
                     }
                     if srcs.is_empty() {
-                        eprintln!("looka assets {sub}: no .blend files to process");
+                        eprintln!("lkc assets {sub}: no .blend files to process");
                         exit(2)
                     }
                     let results: Vec<blender::BlendResult> = srcs

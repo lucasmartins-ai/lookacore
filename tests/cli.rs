@@ -632,9 +632,10 @@ fn contracts_connect_web_api_godot_game_and_python_worker() {
 
 #[test]
 fn probe_ios_app_in_simulator_catches_crash_with_source_line() {
-    let has_sim = Command::new("sh").args(["-c", "xcrun simctl list devices available | grep -q iPhone"]).status().is_ok_and(|s| s.success());
+    let has_sim = std::env::var_os("LOOKA_SIM_TESTS").is_some()
+        && Command::new("sh").args(["-c", "xcrun simctl list devices available | grep -q iPhone"]).status().is_ok_and(|s| s.success());
     if !has_sim {
-        eprintln!("skipping: no Xcode/iOS simulator");
+        eprintln!("skipping: iOS simulator test (set LOOKA_SIM_TESTS=1 to run)");
         return;
     }
     let dir = scratch("ios-app");

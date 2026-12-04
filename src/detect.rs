@@ -244,7 +244,7 @@ pub fn detect(root: &Path) -> ProjectMap {
         let c = match eco {
             "rust" => Some(cargo(dir, &text)),
             "node" => node(root, dir, &text),
-            "python" => Some(python(dir)),
+            "python" => Some(python(root, dir)),
             "go" => Some(go(dir, &text)),
             "cmake" => Some(cmake(dir, &text)),
             "flutter" => Some(flutter(dir, &text)),
@@ -334,37 +334,93 @@ fn node(root: &Path, dir: &Path, t: &str) -> Option<Component> {
     Some(comp("node", v["name"].as_str().map(String::from), fw, cmds))
 }
 
-fn python(dir: &Path) -> Component {
+/// Relative path from `dir` to `.venv/bin/<bin>` or `venv/bin/<bin>`, walking up to `root`.
+fn py_venv_bin(root: &Path, dir: &Path, bin: &str) -> Option<String> {
+    let mut cur = dir;
+    let mut depth = 0usize;
+    loop {
+        for venv in [".venv", "venv"] {
+            if cur.join(venv).join("bin").join(bin).is_file() {
+                return Some(format!("{}{venv}/bin/{bin}", "../".repeat(depth)));
+            }
+        }
+        if cur == root {
+            return None;
+        }
+        let parent = cur.parent()?;
+        if !parent.starts_with(root) {
+            return None;
+        }
+        cur = parent;
+        depth += 1;
+    }
+}
+
+fn has_ancestor_file(root: &Path, dir: &Path, file: &str) -> bool {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.join(file).is_file() {
+            return true;
+        }
+        if d == root {
+            break;
+        }
+        cur = d.parent().filter(|p| p.starts_with(root));
+    }
+    false
+}
+
+/// Whether `module` (`pytest`, `mypy`) is actually installed for `py`, not just whether `python3` is on PATH.
+fn py_has_mod(dir: &Path, py: &str, module: &str) -> bool {
+    if let Some((bin_dir, _)) = py.rsplit_once('/') {
+        if dir.join(bin_dir).join(module).is_file() {
+            return true;
+        }
+    }
+    if !has_bin(dir, py) {
+        return false;
+    }
+    let exe = if py.contains('/') { dir.join(py) } else { PathBuf::from(py) };
+    std::process::Command::new(exe)
+        .args(["-c", &format!("import importlib.util,sys;sys.exit(0 if importlib.util.find_spec({module:?}) else 1)")])
+        .env_clear()
+        .envs(crate::run::safe_env())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn python(root: &Path, dir: &Path) -> Component {
     let t = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "requirements-dev.txt"]
         .iter()
         .filter_map(|f| fs::read_to_string(dir.join(f)).ok())
         .collect::<Vec<_>>()
         .join("\n");
     let tl = t.to_lowercase();
-    let py = [".venv/bin/python", "venv/bin/python"]
-        .into_iter()
-        .find(|p| dir.join(p).is_file())
-        .unwrap_or("python3");
-    let mut cmds = vec![if dir.join("requirements.txt").is_file() {
-        cmd(dir, "install", py, format!("{py} -m pip install -r requirements.txt"))
+    let py = py_venv_bin(root, dir, "python").unwrap_or_else(|| "python3".into());
+    let has_uv_lock = has_ancestor_file(root, dir, "uv.lock");
+    let mut cmds = vec![if has_uv_lock {
+        cmd(dir, "install", "uv", "uv sync")
+    } else if dir.join("requirements.txt").is_file() {
+        cmd(dir, "install", &py, format!("{py} -m pip install -r requirements.txt"))
     } else {
-        cmd(dir, "install", py, format!("{py} -m pip install -e ."))
+        cmd(dir, "install", &py, format!("{py} -m pip install -e ."))
     }];
     // ponytail: pytest is the only runner we drive (it also runs unittest suites).
     if tl.contains("pytest") || dir.join("tests").is_dir() || dir.join("conftest.py").is_file() {
-        cmds.push(cmd(dir, "test", py, format!("{py} -m pytest -q")));
+        cmds.push(Cmd { kind: "test", run: format!("{py} -m pytest -q"), available: py_has_mod(dir, &py, "pytest") });
     }
     if tl.contains("ruff") {
-        let ruff = [".venv/bin/ruff", "venv/bin/ruff"]
-            .into_iter()
-            .find(|p| dir.join(p).is_file())
-            .unwrap_or("ruff");
-        cmds.push(cmd(dir, "lint", ruff, format!("{ruff} check --output-format=concise .")));
+        let ruff = py_venv_bin(root, dir, "ruff").unwrap_or_else(|| "ruff".into());
+        cmds.push(cmd(dir, "lint", &ruff, format!("{ruff} check --output-format=concise .")));
     }
     if tl.contains("mypy") {
-        cmds.push(cmd(dir, "typecheck", py, format!("{py} -m mypy .")));
+        cmds.push(Cmd { kind: "typecheck", run: format!("{py} -m mypy ."), available: py_has_mod(dir, &py, "mypy") });
     } else if tl.contains("pyright") {
-        cmds.push(cmd(dir, "typecheck", "pyright", "pyright"));
+        let pyright = py_venv_bin(root, dir, "pyright").unwrap_or_else(|| "pyright".into());
+        cmds.push(cmd(dir, "typecheck", &pyright, pyright.clone()));
     }
     let fw = found(
         &["django", "fastapi", "flask", "pydantic", "sqlalchemy", "pandas", "numpy", "torch", "streamlit", "pytest"],
@@ -560,6 +616,44 @@ mod tests {
         assert!(tsc.available);
         assert_eq!(node_bin(&root, &root.join("apps/web"), "tsc").as_deref(), Some("../../node_modules/.bin/tsc"));
         assert_eq!(node_bin(&root, &root.join("apps/web"), "missing"), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn python_detects_uv_and_checks_tool_presence_not_just_interpreter() {
+        let root = std::env::temp_dir().join(format!("lkc-py-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".venv/bin")).unwrap();
+        fs::create_dir_all(root.join("svc/tests")).unwrap();
+        fs::write(root.join("uv.lock"), "version = 1\n").unwrap();
+        // Fake venv python that exits 1 on `find_spec`: simulates an interpreter without pytest/mypy installed.
+        let fake_py = root.join(".venv/bin/python");
+        fs::write(&fake_py, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(root.join("svc/pyproject.toml"), "[project]\nname = \"svc\"\ndependencies = [\"pytest\", \"mypy\", \"ruff\"]\n").unwrap();
+
+        let map = detect(&root);
+        let svc = map.components.iter().find(|c| c.dir == "svc").expect("svc component");
+        assert_eq!(svc.cmd("install").unwrap().run, "uv sync");
+        assert_eq!(svc.cmd("test").unwrap().run, "../.venv/bin/python -m pytest -q");
+        assert!(!svc.cmd("test").unwrap().available, "pytest not installed in venv");
+        assert!(!svc.cmd("typecheck").unwrap().available, "mypy not installed in venv");
+
+        // Once installed in the hoisted venv, both become available without shelling out.
+        fs::write(root.join(".venv/bin/pytest"), "#!/bin/sh\n").unwrap();
+        fs::write(root.join(".venv/bin/mypy"), "#!/bin/sh\n").unwrap();
+        fs::write(root.join(".venv/bin/ruff"), "#!/bin/sh\n").unwrap();
+        let map2 = detect(&root);
+        let svc2 = map2.components.iter().find(|c| c.dir == "svc").expect("svc component");
+        assert!(svc2.cmd("test").unwrap().available);
+        assert!(svc2.cmd("typecheck").unwrap().available);
+        assert_eq!(svc2.cmd("lint").unwrap().run, "../.venv/bin/ruff check --output-format=concise .");
+        assert!(svc2.cmd("lint").unwrap().available);
 
         let _ = fs::remove_dir_all(&root);
     }

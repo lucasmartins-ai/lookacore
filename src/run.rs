@@ -137,28 +137,58 @@ pub fn exec(root: &Path, comp: &Component, cmd: &Cmd, timeout: Duration) -> Evid
     };
     reader(Box::new(child.stdout.take().unwrap()), tx.clone());
     reader(Box::new(child.stderr.take().unwrap()), tx);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) if start.elapsed() > timeout => {
-                ev.timed_out = true;
-                unsafe { libc::killpg(pgid, libc::SIGKILL) };
-                break child.wait().ok();
+    // Wait without reaping (WNOWAIT) so child's PID (== pgid) stays reserved until after any cleanup killpg,
+    // eliminating PID/PGID reuse races.
+    let mut waited_status = None;
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+        if rc == 0 {
+            if info.si_signo != 0 {
+                break;
             }
-            Ok(None) => thread::sleep(Duration::from_millis(50)),
-            Err(_) => break None,
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        } else {
+            break;
         }
-    };
-    // reap leftovers (watchers, servers) still holding our pipes.
-    // ponytail: pgid could in theory be reused between reap and kill; waitid(WNOWAIT) if that ever bites.
-    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        if start.elapsed() > timeout {
+            ev.timed_out = true;
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            waited_status = child.wait().ok();
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     let mut text = String::new();
-    for _ in 0..2 {
+    let mut got = 0usize;
+    if !ev.timed_out {
+        // Normal exit: drain pipes briefly first; if both pipes closed cleanly, skip killpg completely.
+        while got < 2 {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(b) => {
+                    text += &(String::from_utf8_lossy(&b).into_owned() + "\n");
+                    got += 1;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // A descendant in pgid is still holding our pipes open; reap it while pgid is still locked.
+                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+    let status = waited_status.or_else(|| child.wait().ok());
+    while got < 2 {
         let left = timeout.saturating_sub(start.elapsed()).max(Duration::from_secs(2));
         match rx.recv_timeout(left) {
-            Ok(b) => text += &(String::from_utf8_lossy(&b).into_owned() + "\n"),
+            Ok(b) => {
+                text += &(String::from_utf8_lossy(&b).into_owned() + "\n");
+                got += 1;
+            }
             Err(_) => {
-                text += "[looka: output still held open by a detached process; stopped reading]\n";
+                text += "[lkc: output still held open by a detached process; stopped reading]\n";
                 break;
             }
         }
@@ -355,7 +385,7 @@ pub fn verify(root: &Path, map: &ProjectMap, kinds: &[String], component: Option
                 _ => full,
             };
             if cmd.available {
-                eprintln!("looka: {k} ({}) `{}`", c.dir, cmd.run);
+                eprintln!("lkc: {k} ({}) `{}`", c.dir, cmd.run);
                 jobs.push((c, cmd.clone()));
             } else {
                 skipped.push(format!("({}) {k}: `{}` — tool not on PATH", c.dir, cmd.run));
@@ -503,7 +533,7 @@ fn rerun_alone(root: &Path, map: &ProjectMap, e: &mut Evidence, changed: &Change
         return;
     }
     let Some(cmd) = c.cmd("test").and_then(|full| narrowed(root, c, full, &files, false)) else { return };
-    eprintln!("looka: re-running {} failing test file(s) alone to rule out flakiness", files.len());
+    eprintln!("lkc: re-running {} failing test file(s) alone to rule out flakiness", files.len());
     let again = exec(root, c, &cmd, timeout);
     // only a clean pass clears them: messages can vary between runs (values, timings), so no per-message matching
     if again.ok && !again.timed_out {
@@ -680,7 +710,7 @@ fn run_baselines(root: &Path, map: &ProjectMap, bk: &BaseKey, jobs: &[(String, S
         .iter()
         .filter_map(|(dir, command)| {
             let comp = map.components.iter().find(|c| &c.dir == dir)?;
-            eprintln!("looka: baseline on {} for `{command}`", &bk.head[..bk.head.len().min(10)]);
+            eprintln!("lkc: baseline on {} for `{command}`", &bk.head[..bk.head.len().min(10)]);
             Some((comp, Cmd { kind: "baseline", run: command.clone(), available: true }))
         })
         .collect();
@@ -935,5 +965,17 @@ mod tests {
         assert_eq!(quote("a b.ts"), "'a b.ts'");
         assert_eq!(quote("it's.ts"), "'it'\\''s.ts'");
         assert_eq!(quote("--config=x.js"), "'./--config=x.js'");
+    }
+
+    #[test]
+    fn exec_reaps_background_child_holding_pipe_without_blocking() {
+        let root = std::env::temp_dir();
+        let c = Component { dir: ".".into(), ecosystem: "make", manifest: String::new(), name: None, frameworks: vec![], commands: vec![] };
+        let cmd = Cmd { kind: "test", run: "sleep 30 & echo done".into(), available: true };
+        let t = Instant::now();
+        let ev = exec(&root, &c, &cmd, Duration::from_secs(5));
+        assert!(ev.ok && !ev.timed_out, "exit={:?} tail={}", ev.exit_code, ev.output_tail);
+        assert!(ev.output_tail.contains("done"), "tail={}", ev.output_tail);
+        assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
     }
 }

@@ -348,7 +348,7 @@ fn analyse(root: &Path, p: &Path, kind: &'static str, profile: &str) -> Asset {
         }
         ("model", "obj") => a.facts = obj_facts(&fs::read_to_string(p).unwrap_or_default()),
         ("model", "blend") if profile == "web" => {
-            issue("info", "source .blend in a web project: export it (`looka assets export`) and ship the .glb".into())
+            issue("info", "source .blend in a web project: export it (`lkc assets export`) and ship the .glb".into())
         }
         ("model", "fbx") if profile == "web" => issue("warning", "FBX is not loadable efficiently on the web; convert to glTF/GLB".into()),
         _ => {}

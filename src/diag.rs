@@ -84,7 +84,7 @@ fn hint(code: Option<&str>, msg: &str) -> Option<String> {
     let h = if m.contains("no module named") || m.contains("cannot find module") || code == Some("TS2307") {
         "missing dependency or wrong import path: check the manifest, then run the component's install command"
     } else if m.contains("command not found") {
-        "toolchain missing on PATH: install it, or check `looka map` for available commands"
+        "toolchain missing on PATH: install it, or check `lkc map` for available commands"
     } else if matches!(code, Some("E0425" | "E0433" | "E0412" | "TS2304")) {
         "unresolved name: missing import, typo, or symbol was renamed"
     } else if matches!(code, Some("E0308" | "TS2322" | "TS2345")) {

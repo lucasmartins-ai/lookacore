@@ -179,18 +179,22 @@ fn ios(root: &Path, c: &Component, timeout: Duration) -> Probe {
     let mut p = Probe::new("ios", &c.dir);
     let proj = c.manifest.trim_end_matches("/project.pbxproj").rsplit('/').next().unwrap_or("App.xcodeproj").to_string();
     let scheme = c.name.clone().unwrap_or_else(|| proj.trim_end_matches(".xcodeproj").to_string());
-    let dd = ".looka/ios-dd";
-    // xcodebuild writes derived data there, relative to the component, whose own .looka may be a link
-    if let Err(e) = crate::safe::looka_dir(&root.join(&c.dir), "ios-dd") {
-        p.note = Some(e);
-        return p;
-    }
+    // Keep DerivedData under <root>/.looka/ios-dd so nested iOS components don't create unignored dirs.
+    let dd_dir = match crate::safe::looka_dir(root, "ios-dd") {
+        Ok(d) => d,
+        Err(e) => {
+            p.note = Some(e);
+            return p;
+        }
+    };
+    let dd = dd_dir.display().to_string();
     let build = Cmd {
         kind: "probe",
         run: format!(
-            "xcodebuild -project {} -scheme {} -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath {dd} build CODE_SIGNING_ALLOWED=NO",
+            "xcodebuild -project {} -scheme {} -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath {} build CODE_SIGNING_ALLOWED=NO",
             sq(&proj),
-            sq(&scheme)
+            sq(&scheme),
+            sq(&dd)
         ),
         available: true,
     };
@@ -202,7 +206,7 @@ fn ios(root: &Path, c: &Component, timeout: Duration) -> Probe {
         p.log_tail = ev.output_tail;
         return p;
     }
-    let products = root.join(&c.dir).join(dd).join("Build/Products/Debug-iphonesimulator");
+    let products = dd_dir.join("Build/Products/Debug-iphonesimulator");
     let Some(app) = fs::read_dir(&products).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "app")) else {
         p.note = Some("build succeeded but no .app was produced".into());
         return p;
