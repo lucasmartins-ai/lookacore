@@ -1,9 +1,12 @@
 [package]
 name = "lookacore"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Universal AI development layer: project intelligence, context compilation and verification for any coding agent"
+description = "Local verification gate and CI for AI coding agents: failure attribution against HEAD/base, local GitHub Actions runner, and repo intelligence"
 license = "MIT"
+repository = "https://github.com/lucasmartins-ai/lookacore"
+homepage = "https://github.com/lucasmartins-ai/lookacore"
+readme = "README.md"
 exclude = ["fixtures"]
 
 [dependencies]

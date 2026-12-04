@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs lkc and looka from a GitHub release, verifying the archive's SHA-256.
 #   curl -fsSL https://raw.githubusercontent.com/lucasmartins-ai/lookacore/main/install.sh | sh
-#   LKC_VERSION=v0.2.0 LKC_BIN_DIR=/usr/local/bin sh install.sh
+#   LKC_VERSION=v0.3.0 LKC_BIN_DIR=/usr/local/bin sh install.sh
 set -eu
 repo="lucasmartins-ai/lookacore"
 version="${LKC_VERSION:-latest}"

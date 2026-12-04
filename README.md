@@ -1,104 +1,161 @@
-# LookaCore (LKC)
+# LookaCore (`lkc`)
 
-The command is `lkc` (`looka` is kept as an alias).
+Local verification gate and CI runner for AI coding agents.
 
-A development layer for AI coding agents. It does not generate apps and does not replace Claude Code, Codex,
-Cursor or local models. Its core job is to stop an agent from calling a change done while it breaks something:
+**Platforms:** macOS (arm64, x86_64) and Linux (x86_64). Single static Rust binary, no runtime dependencies. Windows is not supported. The command is `lkc` (`looka` is installed as a compatibility alias).
 
-```bash
-lkc init     # Claude Code Stop hook + git pre-commit: the agent can't finish, nor commit, while its changes
-             # introduce failures (failures that already exist on HEAD don't count), or change source
-             # code that no check could run against (NOT VERIFIED; docs, config and assets alone pass)
+AI coding agents run in repos that already have failing tests or noisy lint on `main`. Checking an exit code alone blocks every harmless edit; skipping checks lets new breakage slip in. LookaCore solves two concrete problems before code leaves your machine:
+
+1. **Attributed verification gate (`lkc verify --changed`, `lkc verify --base <ref>`, `lkc init`).** Discovers the repo's own typecheck, lint, and test commands, narrows lint and tests to what your changes reach through the import graph, and when something fails, re-runs that command on a pristine clone of `HEAD` (or the merge-base with `--base`). Pre-existing failures are counted separately; Claude Code's Stop hook and git's `pre-commit` hook block only on failures your diff introduced, or when changed source files had no check run against them (`NOT VERIFIED`).
+2. **Local GitHub Actions (`lkc ci`).** Runs `pull_request` jobs from `.github/workflows` locally at a committed rev before `git push`: `ubuntu-*` legs in Docker (or an on-demand Colima profile that stops itself when idle), `macos-*` legs natively on macOS, and `windows-*` legs explicitly reported as GitHub-only.
+
+Compilers, test runners, and build systems stay the authority. LookaCore discovers them from the manifests already in the repository and normalizes what they report.
+
+## What `lkc verify --changed` looks like
+
+Repo with one pre-existing failing test on `HEAD` (`tests/test_legacy.py`). An agent breaks `shop/pricing.py`:
+
+```text
+$ lkc verify --changed --kinds test
+# verify: FAIL — 2 failure(s) introduced by the changes
+✗ exit 1 (.) test `python3 -m pytest -q 'tests/test_cart.py' 'tests/test_legacy.py'` 0.5s
+  error tests/test_cart.py:8 AssertionError
+    hint: test expectation failed: compare expected vs actual values
+  error tests/test_cart.py [test_total_applies_discount] assert 0 == 1350
+    hint: test expectation failed: compare expected vs actual values
+  … 2 pre-existing on HEAD (not caused by these changes; listed in the evidence file)
+evidence: .looka/evidence/1796343767.json
 ```
 
-Around that gate, it gives any agent the same seven things in any repository:
+Exit code `1`: only the introduced failure blocks the agent. After fixing `shop/pricing.py` (while `tests/test_legacy.py` is still failing on `HEAD`):
 
-1. **a map** of what the project is and how it builds and tests (`map`)
-2. **a small context pack** for the task at hand instead of the whole repo (`context`, `outline`)
-3. **change impact**: consumers and the tests that depend on a file through the import graph (`impact`)
-4. **evidence**: the project's own checks run in a controlled environment, with normalized diagnostics, and
-   failures attributed to the change or to HEAD (`verify`, `verify --changed`, `diagnose`)
-5. **behaviour**: run the thing and observe it — crawl a web app, run a game headless, screenshot it (`probe`)
-6. **assets**: one view of models, textures and audio across Blender, three.js, Godot, Unity and Unreal —
-   budgets per target engine, who loads each asset, and headless Blender exports per engine (`assets`)
-7. **contracts**: the HTTP API each component serves and who calls it from which stack — web client, Godot or
-   Unity game, Python worker — with broken calls and endpoints nobody calls (`contracts`)
+```text
+$ lkc verify --changed --kinds test
+# verify: PASS — no failures introduced (all failures pre-exist on HEAD)
+✗ exit 1 (.) test `python3 -m pytest -q 'tests/test_cart.py' 'tests/test_legacy.py'` 0.4s
+    runner: 1 failed, 1 passed in 0.02s
+  … 2 pre-existing on HEAD (not caused by these changes; listed in the evidence file)
+evidence: .looka/evidence/1796343768.json
+```
 
-The existing architecture is input to understand, not a rule to impose. Compilers, test runners and build
-systems stay the authority; looka discovers them and normalizes what they say.
-
-## Measured (owner's repos — details in [docs/benchmark.md](docs/benchmark.md))
-
-- **Breaking vs harmless changes** (mutation benchmark, 5 repos, 2026-10-11): `verify --changed` caught all
-  24 injected bugs the test suites can detect and raised 0 false alarms on 60 harmless edits. Running the full
-  suite also caught 24/24 but alarmed on 12/60: every harmless edit in the repo whose HEAD already fails a test.
-- **Gate with real agents** (117 paired headless `claude -p` runs, 2026-10-14): same solve rate (69 vs 67) and
-  0 full-suite regressions in both arms; 5 runs without the gate ended with failures lkc reports as introduced
-  (lint) vs 0 with it — indicative only (p = 0.06). Cost: median run 56 s → 125 s at the time; after the gate
-  speed work, on repo A's 12 tasks the gated agent's median went from 198–236 s to 99–103 s (54–60 s ungated).
-- **CI replication**: `--ci` turned repo A's 1 database-dependent test failure into 2825/2825 and its
-  pages that answered 500 (no `DATABASE_URL`) into rendered pages.
-
-- **Context retrieval**, 120 held-out commits: the right file first in 52.5% of tasks vs 37.5% for BM25 and
-  10% for aider's repo-map (p = 0.002 vs BM25, paired sign test); median 0.56 s vs aider's 17.9 s.
-- **Behaviour**: `probe` caught an injected Godot parse error and runtime error with `file.gd:line`, a Next.js
-  Server/Client Component 500 with the exact server error, a JS `ReferenceError` in a web game, and one real
-  broken stylesheet path in an existing project.
-- **Agents**, 38 real commits replayed SWE-bench style (57 paired runs), same model: 22/57 accepted with looka
-  vs 19/57 without; per task 3 better, 0 worse, 35 tied (p = 0.25). With a smaller model (Haiku, 26 tasks): 14 vs 14.
-  **No statistically supported difference in solve rate**; looka's measured value is in retrieval, failure attribution, probes and contracts.
-- **Portuguese tasks** over English code: hit@1 0.310 → 0.345 on a fresh sample; English unchanged.
+Exit code `0`.
 
 ## Install
 
-The binary, then the Claude Code plugin (the gate's hooks and the MCP server, no `lkc init` needed):
+Prebuilt binary (macOS arm64/x86_64, Linux x86_64, SHA-256 verified):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lucasmartins-ai/lookacore/main/install.sh | sh
 ```
 
+From source:
+
+```bash
+cargo install --path .
 ```
+
+### Wire the gate
+
+Per repository (merges Claude Code `SessionStart`/`Stop` hooks into `.claude/settings.json` and installs a git `pre-commit` hook):
+
+```bash
+lkc init
+```
+
+Or install the Claude Code plugin globally (hooks plus MCP server, no `lkc init` required per repo):
+
+```text
 /plugin install lookacore --marketplace lucasmartins-ai/lookacore
 ```
 
-From source: `cargo install --path .`. Single static binary, no runtime; prebuilt for macOS (arm64, x86_64) and
-Linux x86_64. Without the binary the plugin says so at session start and blocks nothing.
+Because verifying executes the repository's own scripts, the plugin stays off in every repo until you opt in once with `lkc trust` (`lkc init` trusts the repo automatically). Trusted repo roots are stored in `~/.config/lookacore/trusted`. Without the `lkc` binary installed, the plugin prints a single session-start notice and blocks nothing.
 
-The plugin's hooks fire in every repo, and verifying means running the repo's own scripts, so the gate stays
-off until you trust a repo: `lkc trust` in it (`lkc init` trusts too). Until then it only says how, once per
-session. The list lives in `~/.config/lookacore/trusted`.
+## Core commands
 
-## CLI
+### Verification gate
 
 ```bash
-lkc map                                   # components, toolchains, commands (⚠ marks missing tools)
-lkc context "cap discount coupons at 50%" # ranked files + outlines + snippets, ~4k tokens by default
-lkc outline src/cart.rs
-lkc impact src/pricing.rs                 # who uses it; tests that import it (import graph, 3 hops)
-lkc impact --changed                      # same, for uncommitted git changes
-lkc impact --base origin/main             # same, for the commits since the merge-base with that ref too
-lkc verify                                # typecheck + lint + test; exit 1 on FAIL, 2 when not verified
-lkc verify --kinds test --component dashboard
-lkc verify --changed                      # only tests affected by uncommitted changes; failures that also
-                                            # happen on a pristine HEAD clone are marked pre-existing
-lkc verify --changed --ci                 # same, with the CI job's env + database replicated locally
-lkc verify --base origin/main             # --changed over a range of commits (pre-push, CI): the commits
-                                            # since the merge-base plus uncommitted work, attributed against
-                                            # a pristine checkout of that merge-base
-lkc init                                  # wire the gate: Claude Code SessionStart/Stop hooks + git pre-commit
-lkc gate --hook git                       # what the hooks run
-lkc probe                                 # web: start the dev server (or serve index.html), crawl routes,
-                                            # check status, assets and server-log errors; Godot: run headless
-cargo build 2>&1 | lkc diagnose
+lkc verify                              # discovered typecheck + lint + test (exit 1 FAIL, 2 not verified)
+lkc verify --changed                    # narrowed lint/tests + failure attribution against HEAD
+lkc verify --base origin/main           # range since merge-base with origin/main + uncommitted work
+lkc verify --changed --ci               # replicate CI job env, local Postgres/Redis services, and DB setup first
+lkc verify --kinds test --component web # filter by check kind or monorepo component
+lkc gate --hook git                     # entrypoint called by pre-commit / Claude Code hooks
 ```
 
-Every command takes `--root DIR` and `--json`. `verify`, `probe` and the gate exit 2 (not verified) when they can't
-write under `.looka/`, for any reason: a `.looka` symlink, a `.looka/.gitignore` they can't create, a full disk.
+Every command accepts `--root DIR` and `--json`. `verify`, `probe`, `gate`, and `ci` refuse to follow symlinks under `.looka/` and exit `2` (not verified) whenever evidence or state cannot be written inside the repository.
 
-## MCP (Claude Code, Codex, Cursor, any MCP client)
+How failure attribution and safety work:
 
-`lkc mcp` serves the same operations as tools: `looka_map`, `looka_context`, `looka_outline`,
-`looka_impact`, `looka_verify`, `looka_probe`, `looka_diagnose`.
+- **Command allowlist and scrubbed env:** `verify` runs only commands discovered by `lkc map` (an agent cannot pass arbitrary shell), inside the component directory, in its own process group, with secrets stripped (`PATH`, toolchain dirs, and `CI=1` stay; pass extras with `LOOKA_ENV_PASS=NAME1,NAME2`).
+- **Counted baseline attribution:** on failure, `verify --changed` (or `--base <ref>`) clones `HEAD` (or the merge-base) with `git clone --shared`, symlinks git-ignored build/install directories (`node_modules`, `.venv`, generated clients), re-runs the failing command, and caches the baseline under `.looka/baseline/`. Each baseline diagnostic excuses at most one matching diagnostic (same file, id/code, severity, message). Unparsed failures count as pre-existing only when the base exits with the same code, also unparsed, and already printed every normalized error line.
+- **Flake isolation:** a test file failing in a full run that the diff does not touch or reach is re-run alone once without `--passWithNoTests`; if it passes cleanly alone it is marked flaky rather than blocking. Tests touched or reached by the diff are never waived.
+- **Fail closed on unverified source:** if changed source files had zero checks that can read them (for example a Python script changed beside a Rust crate, or a missing toolchain), the gate blocks as `NOT VERIFIED` instead of passing silently. Docs, config, and asset edits alone still pass.
+- **Not yet:** filesystem and network jails (see [ADR 0001](docs/adr/0001-reuse-native-toolchains.md)).
+
+### Local GitHub Actions (`lkc ci`)
+
+```bash
+lkc ci                  # run pull_request workflows at HEAD before git push
+lkc ci --rev origin/dev # run against a specific commit
+lkc ci --help           # engine selection, CPU/memory/idle env vars
+```
+
+`lkc ci` reads `.github/workflows/*.yml` directly from the commit (leaving the working tree clean), runs `ubuntu-*` legs in Docker (picking `DOCKER_HOST`, then the active Docker context, then an on-demand Colima `lkc` profile that shuts itself down after `LKC_ENGINE_IDLE_MIN` minutes idle), runs `macos-*` legs natively on macOS, and reports `windows-*` legs as GitHub-only.
+
+Repo-scoped secrets and variables are loaded from `~/.config/lkc/ci-secrets/<owner>/<name>.env` (mode `0600`) and `~/.config/lkc/ci-vars/<owner>/<name>.env`. Custom job images can live at `.looka/ci/<job>.Dockerfile`.
+
+## Supported ecosystems
+
+### Tier 1 (tested daily on real projects)
+
+| Ecosystem | Manifests | Discovered commands |
+|---|---|---|
+| TypeScript / JavaScript | `package.json` (npm, pnpm, yarn, bun; monorepo hoisting) | install, build, typecheck (`tsc --noEmit` fallback), lint, test, dev/start |
+| Python | `pyproject.toml`, `setup.py`, `requirements.txt` (`uv.lock` and hoisted `.venv`) | `uv sync` / pip install, `pytest`, `ruff`, `mypy` / `pyright` (checks actual tool presence) |
+| Rust | `Cargo.toml` (workspaces) | `cargo build`, `cargo check`, `cargo clippy -D warnings`, `cargo test`, `cargo run` |
+| Go | `go.mod` | `go build ./...`, `go vet ./...`, `go test ./...` |
+| Godot 4 | `project.godot` | `--import` (typecheck), headless `extends SceneTree` runners in `qa/`, `test/`, `tests/` |
+| Make | `Makefile` | `build`, `check`/`typecheck`, `lint`, `test` targets |
+
+### Experimental (fixture-tested or host-SDK dependent)
+
+| Ecosystem | Manifests | Notes |
+|---|---|---|
+| CMake (C/C++) | `CMakeLists.txt` | `cmake -S . -B build`, `ctest --no-tests=error`; fixture-tested |
+| Flutter | `pubspec.yaml` | `flutter pub get`, `flutter analyze`, `flutter test`; fixture-tested |
+| Gradle (Java/Kotlin) | `build.gradle`, `build.gradle.kts` | `./gradlew` or `gradle` build and test; fixture-tested |
+| Xcode / iOS Simulator | `*.xcodeproj` | `xcodebuild` (no signing) plus simulator launch/crash capture in `probe`; macOS + Xcode only |
+| Unity | `ProjectSettings/ProjectVersion.txt` | Editor discovery from Unity Hub / `UNITY_PATH`, batch compile, EditMode tests; fixture-tested only |
+| Unreal | `*.uproject` | `Build.sh`, `Automation RunTests`; fixture-tested only |
+
+Experimental ecosystems run only when their toolchain or editor is installed; otherwise they are reported as skipped, never as passing.
+
+## Measured results
+
+All numbers below come from [docs/benchmark.md](docs/benchmark.md) and the scripts under `bench/` on the author's repositories (TypeScript/Next.js, Python, Rust, Godot):
+
+- **Breaking vs harmless edits (`bench/mutation.py`, 5 repos, 60 harmless edits, 24 detectable mutants):** `lkc verify --changed` caught **24/24** bugs with **0/60** false alarms (median 25 s). Running the full test suite also caught 24/24 bugs but raised **12/60** false alarms (every harmless edit in the repo whose `HEAD` already had a failing DB test).
+- **CI service replication (`--ci`):** on that same Next.js + Prisma repo, replicating the CI job's env and local Postgres took the test suite from 1 failing DB test to **2825/2825** passing and turned 500 responses in `probe` into rendered pages.
+- **Context retrieval (`bench/retrieval.py`, 120 held-out commits across 6 repos):** `lkc context` ranked a modified file first in **52.5%** of commits (MRR **0.647**, median 561 ms) vs **37.5%** for BM25 (MRR 0.517, p = 0.002 hit@1, p = 0.004 MRR), **25.8%** for grep, and **10.0%** for aider's repo-map (17.9 s, evaluated out of the box as a retriever).
+- **Agent solve rate (honest negative result):** across 57 paired SWE-bench-style runs on Sonnet (`bench/agent_tasks.py`: 22/57 vs 19/57, per task 3 better, 0 worse, 35 tied, p = 0.25) and 26 tasks on Haiku (14/26 vs 14/26, p = 1.0), **there was no statistically supported lift in task completion**, and wall time roughly doubled. In the Stop-hook A/B (`bench/gate_ab.py`, 117 paired `claude -p` runs), solve rate was flat (67/117 vs 69/117, p = 0.63); 0 gated runs vs 5 ungated runs ended with introduced lint failures (p = 0.062, indicative only). Gate speed work cut gated median wall time on the largest repo from 198-236 s to 99-103 s (54-60 s ungated).
+
+LookaCore's measured value is in deterministic verification (separating introduced failures from pre-existing noise, local CI execution, runtime probes, and cross-stack contract checks), not in making frontier models solve more small-repo tasks by themselves.
+
+## Also included
+
+### Repo intelligence and MCP
+
+```bash
+lkc map                                   # components, toolchains, commands
+lkc context "cap discount coupons at 50%" # ranked files, outlines, snippets (~4k tokens default)
+lkc outline src/cart.rs                   # declared symbols
+lkc impact src/pricing.rs                 # consumers and affected tests (3-hop import graph)
+lkc impact --base origin/main             # impact of commits since merge-base + working tree
+cargo build 2>&1 | lkc diagnose           # normalized diagnostics from stdin
+```
+
+`lkc mcp` serves `looka_map`, `looka_context`, `looka_outline`, `looka_impact`, `looka_verify`, `looka_probe`, and `looka_diagnose` over stdio:
 
 ```bash
 claude mcp add looka -- lkc mcp
@@ -114,134 +171,32 @@ args = ["mcp"]
 
 Cursor (`.cursor/mcp.json`): `{"mcpServers": {"looka": {"command": "lkc", "args": ["mcp"]}}}`
 
-### Agent contract (paste into AGENTS.md / CLAUDE.md)
+### Runtime probe (`lkc probe`)
 
-With `lkc init` the last rule is enforced by the hooks; the contract still helps agents without hooks.
+Starts the app or game and observes actual behavior:
 
-```md
-- Unfamiliar repo: run `looka map` once.
-- Before opening files for a task: `looka context "<task>"`.
-- Before changing a shared file or public API: `looka impact <file>`.
-- A task is done only when `looka verify --changed` reports PASS (no failures introduced). On FAIL, fix the
-  diagnostics it marks as introduced.
-- Web apps and games: also run `looka probe` and fix any failing page, missing asset or script error.
-```
+- **Web apps (Next.js, Vite, Nuxt, SvelteKit, Express, Fastify, Hono, Astro) and static sites:** launches the discovered `dev`/`start` script (or a built-in static server for `index.html`), crawls routes and links, checks HTTP 5xx, 404 links, missing assets, server-log errors, and runs headless Chromium (Chrome, Chromium, Brave, Edge, or `LOOKA_BROWSER`, WebGL via SwiftShader) for source-mapped JS runtime errors and blank-frame screenshots.
+- **Godot 4 games:** runs `godot --headless --path . --quit-after 600` and parses `SCRIPT ERROR` / parse errors with `res://file.gd:line`.
+- **iOS apps (`*.xcodeproj`, macOS):** builds into `<root>/.looka/ios-dd`, launches in an iOS Simulator, captures Swift `Fatal error:` / crash report frames with `File.swift:line`, and takes a screenshot.
 
-## Supported ecosystems
+### Cross-stack HTTP contracts (`lkc contracts`)
 
-| Manifest | Commands discovered |
-|---|---|
-| `Cargo.toml` (workspaces) | build, check, clippy, test, run |
-| `package.json` (npm/pnpm/yarn/bun, monorepo folders) | install + scripts: build, typecheck, lint, test, dev; `tsc --noEmit` fallback |
-| `pyproject.toml` / `setup.py` / `requirements.txt` | install, pytest, ruff, mypy/pyright; prefers `.venv` |
-| `go.mod` | build, vet, test |
-| `CMakeLists.txt` | configure+build, ctest |
-| `pubspec.yaml` | pub get, analyze, test |
-| `build.gradle(.kts)` | build, test (wrapper if present) |
-| `Makefile` | build, check, lint, test targets |
-| `project.godot` | `--import` (typecheck), `extends SceneTree` runners in `qa/` `test/` `tests/` |
-| `*.xcodeproj` | xcodebuild build (simulator, no signing), test |
+Matches server endpoints (Next.js App Router and `pages/api`, Express/Fastify/Hono, FastAPI/Flask, axum, Go `net/http`) against client calls (`fetch`/axios/ky, Godot `HTTPRequest`, Unity `UnityWebRequest`, Python `requests`/`httpx`) to report broken calls and uncalled endpoints. `lkc impact` follows these contracts across stacks.
 
-## Contracts: where stacks meet
+### 3D and game assets (`lkc assets`)
 
-```bash
-lkc contracts                       # endpoints ← callers, broken calls, endpoints without callers
-lkc impact app/api/scores/route.ts  # the Godot script, the React page and the Python job that call it
-```
-
-Servers: Next.js route handlers (`app/**/route.ts`, `pages/api`), Express/Fastify/Hono, FastAPI/Flask, axum,
-Go `net/http`. Clients: `fetch`/axios/ky (including `${base}/api/x` and path literals passed through helpers),
-Godot `HTTPRequest`, Unity `UnityWebRequest`, Python `requests`/`httpx` (f-string bases too). Third-party URLs
-are ignored. On the owner's repos it found two real 404s in one Next.js app — calls left behind when a payment-provider route and
-an account route were removed — and no false positives on four other repos.
-
-## Games: one layer across Blender, three.js, Godot, Unity, Unreal
-
-```bash
-lkc map                                          # engines detected: godot, unity (exact editor version),
-                                                   # unreal (.uproject, plugins), three.js/R3F/Babylon/Phaser/Pixi
-lkc assets                                       # budget for the detected target, who loads what, missing refs
-lkc impact assets/models/rock.gltf               # which scenes/scripts/prefabs load this asset
-lkc assets inspect art/hero.blend                # tris after modifiers, materials, missing textures, unapplied scale
-lkc assets export art/hero.blend --for godot     # → assets/models/hero.glb  (no Draco: Godot 4 can't import it)
-lkc assets export art/hero.blend --for three     # → public/models/hero.glb  (Draco + WebP)
-lkc assets export art/hero.blend --for unity     # → Assets/Models/hero.fbx  (Y up, unit scale applied)
-lkc assets export art/hero.blend --for unreal    # → SourceArt/hero.fbx      (Z up, centimetres)
-lkc assets export --changed --for godot          # only the .blend files modified since the last commit
-lkc probe                                        # three.js/WebGL: JS errors (source-mapped), screenshot,
-                                                   # blank-frame detection; Godot: headless run
-```
-
-| | detect | build / typecheck | test | assets |
-|---|---|---|---|---|
-| Godot 4 | `project.godot` | `--import` | `extends SceneTree` runners | `res://` refs, Draco = error |
-| Unity | `ProjectVersion.txt` → editor from Unity Hub (or `UNITY_PATH`) | batch-mode compile (C# `CS0103` diagnostics) | `-runTests` EditMode | `.meta` GUIDs → prefabs/scenes/materials |
-| Unreal | `*.uproject` → `UE_ROOT` / Epic layout | `Build.sh <Name>Editor` | `Automation RunTests` | FBX export conventions |
-| three.js & web 3D | `three`, `@react-three/fiber`, Babylon, Phaser, Pixi, PlayCanvas | project scripts | project scripts | loader paths, `${}`-built paths as globs, 2048px/100k-tri web budget |
-| Blender | `.blend` files, `blender` on PATH (or `LOOKA_BLENDER`) | — | — | headless inspect/export via an embedded script |
-
-**Experimental: Unity and Unreal.** Their commands are generated from the project and checked on fixtures only;
-no editor was available to run them. They run only where the editor is installed (otherwise reported as
-skipped, never as passing). Godot, Blender and Chromium paths are verified on real projects.
-
-## Probe: sites, web games, Godot games
-
-| Target | How it runs | What it checks |
-|---|---|---|
-| Web app (Next, Vite, Nuxt, SvelteKit, Express, Fastify, Hono, Astro…) | the component's own `dev`/`start` script, scrubbed env, own process group; URL read from the server output | `/`, file-system routes (Next `app/` + `pages/`), one link per dynamic template (`/foods/[slug]`), then crawled links; 5xx, 404 links, missing scripts/styles/images/audio, server-log errors (`⨯`, `FATAL`, `…Error:`) |
-| Static site / web game (`index.html`) | built-in static file server (no dependency, path-traversal safe) | every `.html`, links, referenced assets |
-| Godot 4 game | `godot --headless --path . --quit-after 600` | `SCRIPT ERROR` / parse errors with `res://file.gd:line` |
-| iOS app (`*.xcodeproj`) | `xcodebuild` for the simulator, boot a simulator (`LOOKA_SIMULATOR` or the first iPhone), install, launch with the app's console attached | Swift/Clang build errors; still running after 6 s; crash report → exception + the app's own frame with `File.swift:line`; Swift `Fatal error:` / uncaught ObjC exceptions from the log; screenshot + blank-screen check |
-
-JS runtime errors and screenshots need any installed Chromium-family browser (Chrome, Chromium, Brave, Edge,
-or `LOOKA_BROWSER`); WebGL runs on SwiftShader, so 3D games render headless. Error lines are mapped back to the
-original source through the served source maps (Vite inline maps, `.map` files).
-Not yet: Android emulators, Expo/React Native; blank-frame detection looks at the whole frame, so a black canvas
-under an HTML HUD is not flagged.
-
-Diagnostics are parsed from rustc/cargo (long + short), panics, tsc, gcc/clang, go, pytest, node `--test`,
-jest/vitest, and missing-module / missing-tool errors.
-
-## Verification and the sandbox
-
-`verify` runs only commands that `map` discovered (an agent cannot pass arbitrary shell), in the component
-directory, with an allowlisted environment (tokens, keys and cloud credentials are dropped; pass extras with
-`LOOKA_ENV_PASS=NAME1,NAME2`), in its own process group, killed on timeout (default 600s). Each run is saved
-to `.looka/evidence/<ts>.json` and `latest.json` (git-ignored automatically). No commands ran = not verified;
-for the gate, so is a changed source file that no command which ran could read (a Python script beside a Rust
-crate, an `api/` package whose pytest is missing while `web/` type-checks).
-
-Not yet: filesystem/network jails. See [ADR 0001](docs/adr/0001-reuse-native-toolchains.md).
-
-`verify --changed` narrows tests through the import graph (vitest, jest, pytest file filters; go packages;
-other runners run the full suite), giving each runner only tests in its own language. When something fails,
-it clones HEAD (`git clone --shared`, with everything git ignores — installs, generated clients, build
-output — linked in), re-runs the same command, and marks matching failures `pre-existing`. PASS then means:
-no failure introduced by the working-tree changes.
-
-`verify --base <ref>` (MCP: `base`) widens the change set to `git diff <ref>...HEAD` plus the working tree, so
-committed work is verified too (a clean tree after `git commit` is otherwise "nothing changed"). The baseline
-clone is checked out at the merge-base of `<ref>` and HEAD, not at the ref's tip: a base branch that moved on
-must not explain away a failure the range added. When `<ref>` is an ancestor of HEAD the two are the same. A
-ref that doesn't resolve exits 2 instead of reporting no changes. `impact --base <ref>` takes the same set.
-
-`--ci` (on `verify` and `probe`) first replicates the project's CI test job from `.github/workflows`: the
-job's env (secrets and `${{ }}` expressions skipped; variables that change how programs run, such as `PATH`,
-`LD_*`, `NODE_OPTIONS` and `PYTHON*`, are never replicated), its Postgres/Redis services from local binaries
-on a free port with URLs rewritten, and its database setup steps. Setup steps are repository data, so only
-package scripts the manifest declares and migration tools (`prisma`, `alembic`, `manage.py migrate`) run,
-never arbitrary shell. The services are torn down afterwards. A service that can't be started here (no local
-binary, an image other than Postgres/Redis) stops `--ci` with exit 2 before anything runs: the job's URLs would
-still name the CI port on this machine, which may be your own database.
+Inspects models, textures, and audio across three.js/R3F/Babylon/Phaser/Pixi, Godot 4, Unity, Unreal, and Blender: checks engine-specific budgets (for example flagging Draco-compressed glTF in Godot 4), tracks which scenes or scripts load each asset, and runs headless Blender inspection and per-engine exports (`lkc assets inspect`, `lkc assets export --for three|godot|unity|unreal`).
 
 ## Development
 
 ```bash
-cargo test        # unit tests + end-to-end on fixtures/{rs,py,ts}-app (also the benchmark repos)
 cargo clippy --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-Domain terms: [CONTEXT.md](CONTEXT.md). Benchmark protocol: [docs/benchmark.md](docs/benchmark.md).
+The iOS Simulator crash test is opt-in so `cargo test` does not trigger macOS Crash Reporter dialogs: run `LOOKA_SIM_TESTS=1 cargo test --test cli probe_ios_app` when testing simulator probes.
+
+Domain terms: [CONTEXT.md](CONTEXT.md). Benchmarks and reproduction commands: [docs/benchmark.md](docs/benchmark.md).
 
 ## License
 
