@@ -179,8 +179,12 @@ fn ios(root: &Path, c: &Component, timeout: Duration) -> Probe {
     let mut p = Probe::new("ios", &c.dir);
     let proj = c.manifest.trim_end_matches("/project.pbxproj").rsplit('/').next().unwrap_or("App.xcodeproj").to_string();
     let scheme = c.name.clone().unwrap_or_else(|| proj.trim_end_matches(".xcodeproj").to_string());
-    // Keep DerivedData under <root>/.looka/ios-dd so nested iOS components don't create unignored dirs.
-    let dd_dir = match crate::safe::looka_dir(root, "ios-dd") {
+    // Isolate DerivedData per iOS component under <root>/.looka/ios-dd/<hash> so nested apps don't create
+    // unignored dirs and multiple iOS apps in the same repo don't share Build/Products/.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&(&c.dir, &proj, &scheme), &mut h);
+    let dd_rel = format!("ios-dd/{:016x}", std::hash::Hasher::finish(&h));
+    let dd_dir = match crate::safe::looka_dir(root, &dd_rel) {
         Ok(d) => d,
         Err(e) => {
             p.note = Some(e);
@@ -207,7 +211,9 @@ fn ios(root: &Path, c: &Component, timeout: Duration) -> Probe {
         return p;
     }
     let products = dd_dir.join("Build/Products/Debug-iphonesimulator");
-    let Some(app) = fs::read_dir(&products).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "app")) else {
+    let apps: Vec<PathBuf> = fs::read_dir(&products).ok().into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "app")).collect();
+    let want_app = format!("{scheme}.app");
+    let Some(app) = apps.iter().find(|p| p.file_name().is_some_and(|n| n == want_app.as_str())).or_else(|| apps.first()).cloned() else {
         p.note = Some("build succeeded but no .app was produced".into());
         return p;
     };

@@ -137,20 +137,34 @@ pub fn exec(root: &Path, comp: &Component, cmd: &Cmd, timeout: Duration) -> Evid
     };
     reader(Box::new(child.stdout.take().unwrap()), tx.clone());
     reader(Box::new(child.stderr.take().unwrap()), tx);
-    // Wait without reaping (WNOWAIT) so child's PID (== pgid) stays reserved until after any cleanup killpg,
-    // eliminating PID/PGID reuse races.
+    // Wait without reaping (WNOWAIT) so child's PID (== pgid) stays reserved until after cleanup killpg,
+    // eliminating PID/PGID reuse races while still reaping leftover servers/watchers even if pipes closed.
     let mut waited_status = None;
+    let mut use_waitid = true;
     loop {
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
-        if rc == 0 {
-            if info.si_signo != 0 {
-                break;
+        if use_waitid {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+            if rc == 0 {
+                if info.si_signo != 0 {
+                    break;
+                }
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            } else {
+                // e.g. seccomp blocking waitid: fall back to try_wait() while preserving the timeout.
+                use_waitid = false;
+                continue;
             }
-        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
         } else {
-            break;
+            match child.try_wait() {
+                Ok(Some(s)) => {
+                    waited_status = Some(s);
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
         }
         if start.elapsed() > timeout {
             ev.timed_out = true;
@@ -163,20 +177,20 @@ pub fn exec(root: &Path, comp: &Component, cmd: &Cmd, timeout: Duration) -> Evid
     let mut text = String::new();
     let mut got = 0usize;
     if !ev.timed_out {
-        // Normal exit: drain pipes briefly first; if both pipes closed cleanly, skip killpg completely.
+        // Drain pipes briefly so flushing output arrives cleanly before reaping leftover descendants.
         while got < 2 {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(b) => {
                     text += &(String::from_utf8_lossy(&b).into_owned() + "\n");
                     got += 1;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // A descendant in pgid is still holding our pipes open; reap it while pgid is still locked.
-                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
-                    break;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+        }
+        // When child is still unreaped (WNOWAIT), pgid is locked: always killpg to reap silent background
+        // servers/watchers (even with redirected pipes). On the try_wait fallback, only killpg if pipes stay open.
+        if waited_status.is_none() || got < 2 {
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
         }
     }
     let status = waited_status.or_else(|| child.wait().ok());
@@ -977,5 +991,22 @@ mod tests {
         assert!(ev.ok && !ev.timed_out, "exit={:?} tail={}", ev.exit_code, ev.output_tail);
         assert!(ev.output_tail.contains("done"), "tail={}", ev.output_tail);
         assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn exec_reaps_silent_background_descendant_even_when_pipes_close() {
+        let root = std::env::temp_dir();
+        let c = Component { dir: ".".into(), ecosystem: "make", manifest: String::new(), name: None, frameworks: vec![], commands: vec![] };
+        let cmd = Cmd { kind: "test", run: "sleep 30 >/dev/null 2>&1 & echo $!".into(), available: true };
+        let ev = exec(&root, &c, &cmd, Duration::from_secs(5));
+        assert!(ev.ok && !ev.timed_out, "exit={:?} tail={}", ev.exit_code, ev.output_tail);
+        let bg_pid: i32 = ev.output_tail.trim().parse().expect("printed background pid");
+        // Give the kernel a brief moment to complete SIGKILL delivery; background sleep must be gone.
+        thread::sleep(Duration::from_millis(50));
+        let alive = unsafe { libc::kill(bg_pid, 0) } == 0;
+        if alive {
+            unsafe { libc::kill(bg_pid, libc::SIGKILL) };
+        }
+        assert!(!alive, "silent background descendant {bg_pid} survived exec()");
     }
 }

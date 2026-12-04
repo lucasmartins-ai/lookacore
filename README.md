@@ -140,7 +140,7 @@ All numbers below come from [docs/benchmark.md](docs/benchmark.md) and the scrip
 - **Context retrieval (`bench/retrieval.py`, 120 held-out commits across 6 repos):** `lkc context` ranked a modified file first in **52.5%** of commits (MRR **0.647**, median 561 ms) vs **37.5%** for BM25 (MRR 0.517, p = 0.002 hit@1, p = 0.004 MRR), **25.8%** for grep, and **10.0%** for aider's repo-map (17.9 s, evaluated out of the box as a retriever).
 - **Agent solve rate (honest negative result):** across 57 paired SWE-bench-style runs on Sonnet (`bench/agent_tasks.py`: 22/57 vs 19/57, per task 3 better, 0 worse, 35 tied, p = 0.25) and 26 tasks on Haiku (14/26 vs 14/26, p = 1.0), **there was no statistically supported lift in task completion**, and wall time roughly doubled. In the Stop-hook A/B (`bench/gate_ab.py`, 117 paired `claude -p` runs), solve rate was flat (67/117 vs 69/117, p = 0.63); 0 gated runs vs 5 ungated runs ended with introduced lint failures (p = 0.062, indicative only). Gate speed work cut gated median wall time on the largest repo from 198-236 s to 99-103 s (54-60 s ungated).
 
-LookaCore's measured value is in deterministic verification (separating introduced failures from pre-existing noise, local CI execution, runtime probes, and cross-stack contract checks), not in making frontier models solve more small-repo tasks by themselves.
+LookaCore's measured value is deterministic verification: separating introduced failures from pre-existing noise, local CI execution, runtime probes, and cross-stack contract checks.
 
 ## Also included
 

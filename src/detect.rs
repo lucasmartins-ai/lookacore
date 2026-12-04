@@ -334,13 +334,25 @@ fn node(root: &Path, dir: &Path, t: &str) -> Option<Component> {
     Some(comp("node", v["name"].as_str().map(String::from), fw, cmds))
 }
 
-/// Relative path from `dir` to `.venv/bin/<bin>` or `venv/bin/<bin>`, walking up to `root`.
+fn is_exec(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.is_file() && fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// Relative path from `dir` to an executable `.venv/bin/<bin>` or `venv/bin/<bin>`, walking up to `root`.
 fn py_venv_bin(root: &Path, dir: &Path, bin: &str) -> Option<String> {
     let mut cur = dir;
     let mut depth = 0usize;
     loop {
         for venv in [".venv", "venv"] {
-            if cur.join(venv).join("bin").join(bin).is_file() {
+            if is_exec(&cur.join(venv).join("bin").join(bin)) {
                 return Some(format!("{}{venv}/bin/{bin}", "../".repeat(depth)));
             }
         }
@@ -370,26 +382,44 @@ fn has_ancestor_file(root: &Path, dir: &Path, file: &str) -> bool {
     false
 }
 
-/// Whether `module` (`pytest`, `mypy`) is actually installed for `py`, not just whether `python3` is on PATH.
+/// Whether `module` (`pytest`, `mypy`) is available for `py`, without ever executing untrusted repo binaries.
 fn py_has_mod(dir: &Path, py: &str, module: &str) -> bool {
+    // Repo-local venv interpreter: never execute it during `detect()`; check the console script purely on disk.
     if let Some((bin_dir, _)) = py.rsplit_once('/') {
-        if dir.join(bin_dir).join(module).is_file() {
-            return true;
-        }
+        return is_exec(&dir.join(bin_dir).join(module));
     }
     if !has_bin(dir, py) {
         return false;
     }
-    let exe = if py.contains('/') { dir.join(py) } else { PathBuf::from(py) };
-    std::process::Command::new(exe)
-        .args(["-c", &format!("import importlib.util,sys;sys.exit(0 if importlib.util.find_spec({module:?}) else 1)")])
+    // System interpreter on PATH: run from temp_dir with cwd stripped from sys.path and a bounded timeout.
+    let code = format!(
+        "import importlib.util,sys;sys.path=[p for p in sys.path if p not in ('','.')];sys.exit(0 if importlib.util.find_spec({module:?}) else 1)"
+    );
+    let Ok(mut child) = std::process::Command::new(py)
+        .args(["-c", &code])
+        .current_dir(std::env::temp_dir())
         .env_clear()
         .envs(crate::run::safe_env())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .spawn()
+    else {
+        return false;
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.success(),
+            Ok(None) if start.elapsed() > std::time::Duration::from_secs(2) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(_) => return false,
+        }
+    }
 }
 
 fn python(root: &Path, dir: &Path) -> Component {
@@ -400,7 +430,9 @@ fn python(root: &Path, dir: &Path) -> Component {
         .join("\n");
     let tl = t.to_lowercase();
     let py = py_venv_bin(root, dir, "python").unwrap_or_else(|| "python3".into());
-    let has_uv_lock = has_ancestor_file(root, dir, "uv.lock");
+    // Ancestor uv.lock applies only to pyproject-based members, not standalone requirements.txt services.
+    let has_uv_lock = dir.join("uv.lock").is_file()
+        || (dir.join("pyproject.toml").is_file() && has_ancestor_file(root, dir, "uv.lock"));
     let mut cmds = vec![if has_uv_lock {
         cmd(dir, "install", "uv", "uv sync")
     } else if dir.join("requirements.txt").is_file() {
@@ -621,34 +653,47 @@ mod tests {
     }
 
     #[test]
-    fn python_detects_uv_and_checks_tool_presence_not_just_interpreter() {
+    fn python_detects_uv_and_checks_tool_presence_without_executing_repo_python() {
         let root = std::env::temp_dir().join(format!("lkc-py-detect-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join(".venv/bin")).unwrap();
         fs::create_dir_all(root.join("svc/tests")).unwrap();
+        fs::create_dir_all(root.join("legacy")).unwrap();
         fs::write(root.join("uv.lock"), "version = 1\n").unwrap();
-        // Fake venv python that exits 1 on `find_spec`: simulates an interpreter without pytest/mypy installed.
-        let fake_py = root.join(".venv/bin/python");
-        fs::write(&fake_py, "#!/bin/sh\nexit 1\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let sentinel = root.join("ran_untrusted_python");
+        let make_exec = |p: &Path, body: &str| {
+            fs::write(p, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        // Untrusted repo .venv/bin/python: detect() must never execute it.
+        make_exec(&root.join(".venv/bin/python"), &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", sentinel.display()));
+        // Non-executable .venv/bin/ruff must be ignored in favor of PATH.
+        fs::write(root.join(".venv/bin/ruff"), "#!/bin/sh\n").unwrap();
         fs::write(root.join("svc/pyproject.toml"), "[project]\nname = \"svc\"\ndependencies = [\"pytest\", \"mypy\", \"ruff\"]\n").unwrap();
+        // Standalone requirements.txt service must not be hijacked by root uv.lock.
+        fs::write(root.join("legacy/requirements.txt"), "flask==3.0\n").unwrap();
 
         let map = detect(&root);
+        assert!(!sentinel.exists(), "detect() executed untrusted repo .venv/bin/python");
         let svc = map.components.iter().find(|c| c.dir == "svc").expect("svc component");
         assert_eq!(svc.cmd("install").unwrap().run, "uv sync");
         assert_eq!(svc.cmd("test").unwrap().run, "../.venv/bin/python -m pytest -q");
         assert!(!svc.cmd("test").unwrap().available, "pytest not installed in venv");
         assert!(!svc.cmd("typecheck").unwrap().available, "mypy not installed in venv");
+        assert_eq!(svc.cmd("lint").unwrap().run, "ruff check --output-format=concise .");
+        let legacy = map.components.iter().find(|c| c.dir == "legacy").expect("legacy component");
+        assert!(legacy.cmd("install").unwrap().run.contains("pip install -r requirements.txt"), "{}", legacy.cmd("install").unwrap().run);
 
-        // Once installed in the hoisted venv, both become available without shelling out.
-        fs::write(root.join(".venv/bin/pytest"), "#!/bin/sh\n").unwrap();
-        fs::write(root.join(".venv/bin/mypy"), "#!/bin/sh\n").unwrap();
-        fs::write(root.join(".venv/bin/ruff"), "#!/bin/sh\n").unwrap();
+        // Once executable console scripts exist in the hoisted venv, tools become available purely on disk.
+        make_exec(&root.join(".venv/bin/pytest"), "#!/bin/sh\n");
+        make_exec(&root.join(".venv/bin/mypy"), "#!/bin/sh\n");
+        make_exec(&root.join(".venv/bin/ruff"), "#!/bin/sh\n");
         let map2 = detect(&root);
+        assert!(!sentinel.exists(), "detect() executed untrusted repo .venv/bin/python");
         let svc2 = map2.components.iter().find(|c| c.dir == "svc").expect("svc component");
         assert!(svc2.cmd("test").unwrap().available);
         assert!(svc2.cmd("typecheck").unwrap().available);
