@@ -79,7 +79,7 @@ const VALUED: &[&str] = &["root", "budget", "kinds", "component", "timeout", "pa
 
 /// Uncommitted files under root (including untracked), any type.
 fn git_changed(root: &std::path::Path) -> Vec<String> {
-    let out = std::process::Command::new("git").arg("-C").arg(root).args(["status", "--porcelain", "-z", "--untracked-files=all"]).output();
+    let out = run::git_for(root).args(["status", "--porcelain", "-z", "--untracked-files=all"]).output();
     let Ok(o) = out else { return vec![] };
     let raw = String::from_utf8_lossy(&o.stdout).into_owned();
     let mut it = raw.split('\0');

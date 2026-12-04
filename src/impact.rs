@@ -6,7 +6,6 @@ use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
-use std::process::Command;
 use std::sync::LazyLock;
 
 static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
@@ -231,7 +230,7 @@ pub fn generated(p: &Path) -> bool {
 /// `base`: also the files committed since the merge-base with that ref (`git diff <base>...HEAD`), so a range
 /// of commits is verified, not only the working tree. Err only for a bad `base`; outside git, no changes.
 pub fn changes(root: &Path, base: Option<&str>) -> Result<(Vec<String>, bool), String> {
-    let git = |args: &[&str]| Command::new("git").arg("-C").arg(root).args(args).output().ok().filter(|o| o.status.success());
+    let git = |args: &[&str]| crate::run::git_for(root).args(args).output().ok().filter(|o| o.status.success());
     let (Some(top), Some(st)) = (git(&["rev-parse", "--show-toplevel"]), git(&["status", "--porcelain", "-z", "--untracked-files=all"])) else {
         return if base.is_some() { Err(format!("{} is not inside a git repository", root.display())) } else { Ok((vec![], true)) };
     };
@@ -316,6 +315,7 @@ pub fn render(i: &Impact) -> String {
 mod tests {
     use super::*;
     use std::fs;
+    use std::process::Command;
 
     #[test]
     fn alias_imported_test_is_found_even_when_target_has_outgoing_imports() {

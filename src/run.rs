@@ -9,7 +9,8 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use regex::Regex;
+use std::sync::{mpsc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,6 +40,9 @@ pub struct Evidence {
     pub duration_ms: u128,
     pub diagnostics: Vec<Diagnostic>,
     pub output_tail: String,
+    /// with `--changed`: a failure no parser read that the baseline reproduces (see `attribute`)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preexisting: bool,
 }
 
 #[derive(Serialize)]
@@ -95,6 +99,7 @@ pub fn exec(root: &Path, comp: &Component, cmd: &Cmd, timeout: Duration) -> Evid
         duration_ms: 0,
         diagnostics: vec![],
         output_tail: String::new(),
+        preexisting: false,
     };
     let spawned = Command::new("sh")
         .arg("-c")
@@ -411,7 +416,7 @@ fn attribute(root: &Path, map: &ProjectMap, results: &mut [Evidence], changed: &
             // tracked source under a `build/` or `dist/` dir must still count, or the gate fails open there.
             let ignored = |f: &str| {
                 crate::impact::generated(Path::new(f))
-                    && Command::new("git").arg("-C").arg(root).args(["check-ignore", "-q", "--", f]).status().is_ok_and(|s| s.success())
+                    && git_for(root).args(["check-ignore", "-q", "--", f]).status().is_ok_and(|s| s.success())
             };
             x.preexisting = x.file.as_deref().is_some_and(ignored);
         }
@@ -419,9 +424,15 @@ fn attribute(root: &Path, map: &ProjectMap, results: &mut [Evidence], changed: &
         if e.kind == "test" && !e.timed_out {
             rerun_alone(root, map, e, changed, timeout);
         }
+        // a failure no parser read can't be matched diagnostic by diagnostic: it is pre-existing only when the base
+        // failed the same way (same exit code, also unread) and already printed every error line it prints
+        e.preexisting = e.diagnostics.is_empty() && !e.timed_out && !before.ok && before.diagnostics.is_empty() && before.exit_code == e.exit_code && {
+            let now = error_lines(&e.output_tail, root);
+            !now.is_empty() && now.iter().all(|l| before.errors.contains(l))
+        };
         let new = e.diagnostics.iter().filter(|x| !x.preexisting && !x.flaky).count();
-        // a failure we can't parse, or a run cut short, can't be attributed: count it as introduced
-        introduced += if e.diagnostics.is_empty() || e.timed_out { new.max(1) } else { new };
+        // any other failure we can't parse, or a run cut short, can't be attributed: count it as introduced
+        introduced += if e.preexisting { 0 } else if e.diagnostics.is_empty() || e.timed_out { new.max(1) } else { new };
     }
     Ok(introduced)
 }
@@ -440,6 +451,22 @@ fn mark_preexisting(diags: &mut [Diagnostic], before: &[Diagnostic]) {
             x.preexisting = true;
         }
     }
+}
+
+/// The error lines of a failure no parser read, comparable across checkouts: colours, the checkout's own path (the
+/// baseline runs in a temporary clone) and numbers (durations, pids, counts) left out.
+fn error_lines(out: &str, root: &Path) -> Vec<String> {
+    static ERR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:error|fail|fatal|exception|panic)").unwrap());
+    static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").unwrap());
+    let root = root.display().to_string();
+    let mut v: Vec<String> = diag::strip_ansi(out)
+        .lines()
+        .filter(|l| ERR.is_match(l))
+        .map(|l| NUM.replace_all(&l.replace(&root, ""), "#").trim().to_string())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// Runs the closures on their own threads and returns their results in order.
@@ -486,8 +513,94 @@ fn rerun_alone(root: &Path, map: &ProjectMap, e: &mut Evidence, changed: &Change
     }
 }
 
-fn git_out(args: &[&str]) -> Result<String, String> {
-    let o = Command::new("git").args(args).output().map_err(|e| e.to_string())?;
+/// Repo-binding env vars git exports inside hooks (pre-commit, pre-push) and worktree invocations.
+const GIT_REPO_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+];
+
+/// Config env vars stripped on temporary baseline clones so caller `-c core.hooksPath=…` cannot fire hooks there.
+const GIT_CONFIG_ENV: &[&str] = &["GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
+
+/// A `git` command detached from all caller repo and config env vars (used for temporary baseline clones).
+fn git_isolated() -> Command {
+    let mut cmd = Command::new("git");
+    for k in GIT_REPO_ENV.iter().chain(GIT_CONFIG_ENV) {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
+fn canon_env_path(var: &str, base: &Path) -> Option<PathBuf> {
+    let raw = PathBuf::from(std::env::var_os(var)?);
+    let abs = if raw.is_absolute() { raw } else { base.join(raw) };
+    Some(fs::canonicalize(&abs).unwrap_or(abs))
+}
+
+/// Whether the process's `GIT_DIR` / `GIT_WORK_TREE` env belongs to `root` (normal hook in `root`,
+/// or a separate-git-dir worktree with no `.git` inside `root`), rather than a different repository.
+fn git_env_matches(root: &Path) -> bool {
+    let root_c = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let env_dir = canon_env_path("GIT_DIR", &root_c);
+    let env_wt = canon_env_path("GIT_WORK_TREE", &root_c);
+    if env_dir.is_none() && env_wt.is_none() {
+        return true;
+    }
+    let own = |flag: &str| {
+        git_isolated()
+            .arg("-C")
+            .arg(&root_c)
+            .args(["rev-parse", flag])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let p = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim_end_matches(['\r', '\n']));
+                fs::canonicalize(&p).unwrap_or(p)
+            })
+    };
+    let own_dir = own("--absolute-git-dir");
+    if env_dir.is_some() && own_dir == env_dir {
+        return true;
+    }
+    if let Some(wt) = &env_wt {
+        if root_c.starts_with(wt) {
+            // Keep separate-git-dir env unless `root` sits inside a stricter nested `.git` repo under `wt`.
+            let nested = own("--show-toplevel").is_some_and(|top| top.starts_with(wt) && top != *wt);
+            return !nested;
+        }
+        return false;
+    }
+    // `GIT_DIR` set without `GIT_WORK_TREE`: keep only when `root` has no `.git` of its own and is cwd.
+    own_dir.is_none() && std::env::current_dir().ok().and_then(|c| fs::canonicalize(c).ok()).is_some_and(|c| c == root_c)
+}
+
+/// A `git -C <root>` command that preserves hook/separate-git-dir env (`GIT_INDEX_FILE`, `GIT_DIR`,
+/// `GIT_WORK_TREE`) when it belongs to `root`, and strips foreign repo env vars when it does not.
+pub fn git_for(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    if !git_env_matches(root) {
+        for k in GIT_REPO_ENV {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.arg("-C").arg(root);
+    cmd
+}
+
+fn git_out(cmd: &mut Command, args: &[&str]) -> Result<String, String> {
+    let o = cmd.args(args).output().map_err(|e| e.to_string())?;
     if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
 }
 
@@ -502,11 +615,10 @@ struct BaseKey {
 
 impl BaseKey {
     fn new(root: &Path, map: &ProjectMap, base: Option<&str>) -> Result<Self, String> {
-        let r = root.to_str().ok_or("non-utf8 path")?;
         // the merge-base, not the ref's tip: a base branch that moved on must not explain away a failure the range added
         let head = match base {
-            Some(b) => git_out(&["-C", r, "merge-base", b, "HEAD"])?,
-            None => git_out(&["-C", r, "rev-parse", "HEAD"])?,
+            Some(b) => git_out(&mut git_for(root), &["merge-base", b, "HEAD"])?,
+            None => git_out(&mut git_for(root), &["rev-parse", "HEAD"])?,
         };
         // installed deps are shared with the baseline (symlinked), so they are part of the key
         let locks: Vec<u8> = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "Cargo.lock", "poetry.lock", "uv.lock", "requirements.txt", "go.sum"]
@@ -531,19 +643,29 @@ fn run_baselines(root: &Path, map: &ProjectMap, bk: &BaseKey, jobs: &[(String, S
     if jobs.is_empty() {
         return Ok(());
     }
-    let root_s = root.to_str().ok_or("non-utf8 path")?;
-    let top = fs::canonicalize(git_out(&["-C", root_s, "rev-parse", "--show-toplevel"])?).map_err(|e| e.to_string())?;
+    let top = fs::canonicalize(git_out(&mut git_for(root), &["rev-parse", "--show-toplevel"])?).map_err(|e| e.to_string())?;
+    let source_git_dir = {
+        let o = git_for(root).args(["rev-parse", "--absolute-git-dir"]).output().map_err(|e| e.to_string())?;
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+        }
+        let s = String::from_utf8_lossy(&o.stdout);
+        s.strip_suffix('\n').unwrap_or(&s).strip_suffix('\r').unwrap_or(s.strip_suffix('\n').unwrap_or(&s)).to_string()
+    };
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
     let base = std::env::temp_dir().join(format!("looka-base-{}-{nanos}", std::process::id()));
     let base_s = base.to_str().ok_or("non-utf8 path")?;
-    git_out(&["clone", "-q", "--shared", "--no-checkout", top.to_str().ok_or("non-utf8 path")?, base_s])?;
-    git_out(&["-C", base_s, "checkout", "-q", "--detach", &bk.head])?;
+    git_out(&mut git_isolated(), &["-c", "core.hooksPath=/dev/null", "clone", "-q", "--shared", "--no-checkout", &source_git_dir, base_s])?;
+    if let Err(e) = git_out(&mut git_isolated(), &["-C", base_s, "-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach", &bk.head]) {
+        let _ = fs::remove_dir_all(&base);
+        return Err(e);
+    }
     // canonical, so absolute paths printed by tools strip the same way as in the working tree
     let base = fs::canonicalize(&base).map_err(|e| e.to_string())?;
     let base_root = base.join(root.strip_prefix(&top).map_err(|e| e.to_string())?);
     // what git ignores is not in the clone: installs, generated clients (prisma/generated-client), build
     // output. Without them HEAD fails differently ("Cannot find module …") and nothing matches as pre-existing.
-    if let Ok(ignored) = git_out(&["-C", top.to_str().unwrap_or("."), "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]) {
+    if let Ok(ignored) = git_out(&mut git_for(&top), &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]) {
         for rel in ignored.lines().map(|l| l.trim_end_matches('/')).filter(|l| !l.is_empty() && !l.split('/').any(|c| c == ".looka")) {
             let (src, dst) = (top.join(rel), base.join(rel));
             if !dst.exists() {
@@ -567,7 +689,7 @@ fn run_baselines(root: &Path, map: &ProjectMap, bk: &BaseKey, jobs: &[(String, S
         if before.timed_out || before.exit_code.is_none() {
             continue; // not a baseline worth remembering; the failure stays unattributed
         }
-        let b = Baseline { ok: before.ok, exit_code: before.exit_code, diagnostics: before.diagnostics };
+        let b = Baseline { ok: before.ok, exit_code: before.exit_code, errors: error_lines(&before.output_tail, &base_root), diagnostics: before.diagnostics };
         // best effort, as before: a refused cache write only means the baseline runs again next time
         let _ = crate::safe::write(&bk.path(&comp.dir, &cmd.run), serde_json::to_string(&b).unwrap_or_default().as_bytes());
     }
@@ -616,6 +738,9 @@ struct Baseline {
     ok: bool,
     exit_code: Option<i32>,
     diagnostics: Vec<Diagnostic>,
+    /// `error_lines` of the output, for failures no parser read
+    #[serde(default)]
+    errors: Vec<String>,
 }
 
 fn save(root: &Path, r: &Report) -> Result<String, String> {
@@ -653,7 +778,9 @@ pub fn render(r: &Report) -> String {
             s += &format!("    runner: {}\n", sum.split_whitespace().collect::<Vec<_>>().join(" "));
         }
         if !e.ok {
-            if e.diagnostics.is_empty() {
+            if e.preexisting {
+                s += &format!("  … pre-existing on {at}: it fails the same way there (not caused by these changes)\n");
+            } else if e.diagnostics.is_empty() {
                 let lines: Vec<&str> = e.output_tail.lines().collect();
                 s += &lines[lines.len().saturating_sub(20)..].iter().map(|l| format!("    {l}\n")).collect::<String>();
             } else {
@@ -762,6 +889,7 @@ mod tests {
                 flaky: false,
             }],
             output_tail: String::new(),
+            preexisting: false,
         };
         // Even when the test is NOT in changed.tests and complete=true, re-running must pass `src/a.test.ts` (not `apps/web/src/a.test.ts`), so it still fails and stays non-flaky
         let ch = Changed { files: vec!["apps/web/src/other.ts".into()], tests: vec![], complete: true, base: None };
